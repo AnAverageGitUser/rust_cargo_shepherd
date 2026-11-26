@@ -29,6 +29,26 @@ pub fn pipe_name() -> String {
     r"\\.\pipe\cargo-shepherd".to_string()
 }
 
+/// A caller's environment variables as name and value pairs, sent with a job so the
+/// cargo process sees what the caller's shell set (`RUST_LOG=debug cargo test`).
+pub type CallerEnv = Vec<(String, String)>;
+
+/// The environment of this process in the form a job carries it: every variable with
+/// a usable name (Windows keeps per-drive entries named like `=C:`, which cannot be
+/// set on a child and are left out). A name or value that is not valid Unicode is
+/// converted lossily.
+pub fn caller_env() -> CallerEnv {
+    std::env::vars_os()
+        .map(|(name, value)| {
+            (
+                name.to_string_lossy().to_string(),
+                value.to_string_lossy().to_string(),
+            )
+        })
+        .filter(|(name, _)| !name.is_empty() && !name.contains('='))
+        .collect()
+}
+
 /// Client → Daemon
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -40,6 +60,10 @@ pub enum ClientMsg {
         args: Vec<String>,
         /// Override project default priority. `None` = use config.
         priority: Option<Priority>,
+        /// The caller's environment for the cargo process. `None` (also from an older
+        /// client) = the daemon's own environment.
+        #[serde(default)]
+        env: Option<CallerEnv>,
     },
 
     /// Keep the connection open until the job finishes. Used by the `cargo`
@@ -49,6 +73,10 @@ pub enum ClientMsg {
         project_dir: String,
         args: Vec<String>,
         priority: Option<Priority>,
+        /// The caller's environment for the cargo process. `None` (also from an older
+        /// shim) = the daemon's own environment.
+        #[serde(default)]
+        env: Option<CallerEnv>,
     },
 
     SetJobPriority {
@@ -251,4 +279,55 @@ pub struct QueuedJobSnapshot {
 
 fn default_queue_source() -> QueuedJobSource {
     QueuedJobSource::Sheppard
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_from_an_older_client_has_no_environment() {
+        let line = r#"{"type":"run_attached","job_id":"j","project_dir":"/p","args":["check"],"priority":null}"#;
+        let msg: ClientMsg = serde_json::from_str(line).expect("the older form parses");
+        match msg {
+            ClientMsg::RunAttached { env, args, .. } => {
+                assert_eq!(env, None);
+                assert_eq!(args, vec!["check".to_string()]);
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_job_carries_its_environment_through_the_wire_form() {
+        let env = vec![
+            ("RUST_LOG".to_string(), "debug".to_string()),
+            (
+                "MULTI".to_string(),
+                "line one\nline \"two\" = x".to_string(),
+            ),
+        ];
+        let msg = ClientMsg::RunAttached {
+            job_id: "j".to_string(),
+            project_dir: "/p".to_string(),
+            args: vec!["test".to_string()],
+            priority: None,
+            env: Some(env.clone()),
+        };
+        let line = serde_json::to_string(&msg).expect("serializes");
+        assert!(!line.contains('\n'), "one message stays one line");
+        match serde_json::from_str::<ClientMsg>(&line).expect("parses") {
+            ClientMsg::RunAttached { env: back, .. } => assert_eq!(back, Some(env)),
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_caller_s_environment_has_only_usable_names() {
+        let env = caller_env();
+        assert!(!env.is_empty());
+        assert!(env
+            .iter()
+            .all(|(name, _)| !name.is_empty() && !name.contains('=')));
+    }
 }

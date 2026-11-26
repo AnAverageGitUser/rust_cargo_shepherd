@@ -164,9 +164,27 @@ pub struct GlobalConfig {
     #[serde(default = "default_herd_max_active")]
     pub herd_max_active: usize,
 
+    /// Cargo subcommands the shim runs directly, without the daemon: no queue, no
+    /// resource gate, no `CARGO_BUILD_JOBS`, and with the caller's environment and
+    /// terminal. Meant for quick tools behind cargo aliases (`cargo refs`), which must
+    /// not wait behind builds. Matched against the subcommand as typed, so an alias is
+    /// named by its alias. Default: empty.
+    #[serde(default)]
+    pub passthrough: Vec<String>,
+
+    /// Send the caller's environment variables with every job, so a managed cargo call
+    /// sees what the caller's shell set (`RUST_LOG=debug cargo test`). `CARGO_BUILD_JOBS`
+    /// stays the daemon's. When false, cargo runs with the daemon's environment.
+    #[serde(default = "default_forward_env")]
+    pub forward_env: bool,
+
     /// Per-project overrides. Matched by canonicalized path prefix.
     #[serde(default)]
     pub projects: Vec<ProjectConfig>,
+}
+
+fn default_forward_env() -> bool {
+    true
 }
 
 impl Default for GlobalConfig {
@@ -184,6 +202,8 @@ impl Default for GlobalConfig {
             herd_ram_resume_pct: 70.0,
             herd_scan_ms: 250,
             herd_max_active: 1,
+            passthrough: Vec::new(),
+            forward_env: default_forward_env(),
             projects: Vec::new(),
         }
     }
@@ -235,6 +255,19 @@ impl GlobalConfig {
             .with_context(|| format!("Cannot write config: {}", path.display()))?;
 
         Ok(())
+    }
+
+    // ── Passthrough ───────────────────────────────────────────────────────────
+
+    /// Whether the shim runs the cargo call `args` (everything after `cargo`) directly
+    /// instead of sending it to the daemon: its subcommand is listed in `passthrough`,
+    /// or it has none (`cargo --version`, `cargo --list`), so there is nothing to
+    /// coordinate.
+    pub fn passes_through(&self, args: &[String]) -> bool {
+        match cargo_subcommand(args) {
+            Some(subcommand) => self.passthrough.iter().any(|name| name == subcommand),
+            None => true,
+        }
     }
 
     // ── Project lookup ────────────────────────────────────────────────────────
@@ -451,6 +484,29 @@ fn default_herd_max_active() -> usize {
     1
 }
 
+/// Cargo's own options that take their value as the next argument and may stand
+/// before the subcommand (`cargo --color never build`).
+const CARGO_OPTIONS_WITH_VALUE: [&str; 5] = ["--color", "--config", "-Z", "-C", "--explain"];
+
+/// The subcommand of a cargo call, given everything after `cargo`: the first argument
+/// that is neither a toolchain (`+nightly`), an option, nor an option's value. `None`
+/// when the call has no subcommand (`cargo --version`, `cargo -V`, `cargo --list`,
+/// a bare `cargo`).
+pub fn cargo_subcommand(args: &[String]) -> Option<&str> {
+    let mut args = args.iter().map(String::as_str).peekable();
+    if args.peek().is_some_and(|first| first.starts_with('+')) {
+        args.next();
+    }
+    while let Some(arg) = args.next() {
+        if CARGO_OPTIONS_WITH_VALUE.contains(&arg) {
+            args.next();
+        } else if !arg.starts_with('-') {
+            return Some(arg);
+        }
+    }
+    None
+}
+
 pub fn slot_limit_label(slots: usize) -> String {
     if slots == 0 {
         "unlimited".to_string()
@@ -479,6 +535,81 @@ mod tests {
     fn normalize_child_jobs_keeps_cargo_thread_count_positive() {
         assert_eq!(normalize_child_jobs(0), 1);
         assert_eq!(normalize_child_jobs(4), 4);
+    }
+
+    fn args(line: &str) -> Vec<String> {
+        line.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn cargo_subcommand_skips_toolchain_options_and_their_values() {
+        assert_eq!(cargo_subcommand(&args("build --release")), Some("build"));
+        assert_eq!(cargo_subcommand(&args("refs show DEC-1")), Some("refs"));
+        assert_eq!(
+            cargo_subcommand(&args("+nightly -q test -p x")),
+            Some("test")
+        );
+        assert_eq!(
+            cargo_subcommand(&args("--color never refs rules")),
+            Some("refs")
+        );
+        assert_eq!(
+            cargo_subcommand(&args("--color=never refs rules")),
+            Some("refs")
+        );
+        assert_eq!(
+            cargo_subcommand(&args("-Z unstable-options --config a=1 run")),
+            Some("run")
+        );
+        assert_eq!(cargo_subcommand(&args("-C some/dir check")), Some("check"));
+    }
+
+    #[test]
+    fn cargo_subcommand_is_none_without_one() {
+        assert_eq!(cargo_subcommand(&args("")), None);
+        assert_eq!(cargo_subcommand(&args("--version")), None);
+        assert_eq!(cargo_subcommand(&args("+stable -V")), None);
+        assert_eq!(cargo_subcommand(&args("--list")), None);
+        assert_eq!(cargo_subcommand(&args("--explain E0001")), None);
+    }
+
+    #[test]
+    fn nothing_with_a_subcommand_passes_through_by_default() {
+        let config = GlobalConfig::default();
+        assert!(config.passthrough.is_empty());
+        assert!(!config.passes_through(&args("build")));
+        assert!(!config.passes_through(&args("refs show DEC-1")));
+        assert!(!config.passes_through(&args("run -q -p refs -- show DEC-1")));
+    }
+
+    #[test]
+    fn listed_subcommands_and_calls_without_one_pass_through() {
+        let config = GlobalConfig {
+            passthrough: vec!["refs".to_string(), "code".to_string()],
+            ..GlobalConfig::default()
+        };
+        assert!(config.passes_through(&args("refs show DEC-1")));
+        assert!(config.passes_through(&args("--color never code search words")));
+        assert!(config.passes_through(&args("--version")));
+        // only the subcommand counts: a listed name as a later argument is no match
+        assert!(!config.passes_through(&args("test refs")));
+        assert!(!config.passes_through(&args("run -p refs")));
+        // exact names: no prefix match
+        assert!(!config.passes_through(&args("refsx")));
+        assert!(!config.passes_through(&args("nextest run")));
+    }
+
+    #[test]
+    fn a_config_file_without_passthrough_still_loads() {
+        let older = "slots = 0\nmax_cpu_pct = 90.0\nmax_ram_pct = 85.0\nchild_jobs = 8\n\
+                     log_level = \"info\"\nui_refresh_ms = 500\n";
+        let config: GlobalConfig = toml::from_str(older).expect("an older config file loads");
+        assert!(config.passthrough.is_empty());
+        assert!(config.forward_env, "forwarding is on unless switched off");
+
+        let newer = format!("{older}passthrough = [\"refs\"]\n");
+        let config: GlobalConfig = toml::from_str(&newer).expect("a config with the list loads");
+        assert_eq!(config.passthrough, vec!["refs".to_string()]);
     }
 
     #[test]

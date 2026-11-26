@@ -198,6 +198,22 @@ async fn cmd_cargo_shim() -> Result<()> {
         .skip(1)
         .map(|arg| arg.to_string_lossy().to_string())
         .collect();
+
+    // Quick tools named in the config's `passthrough` (and calls without a subcommand,
+    // like `cargo --version`) skip the daemon: they must not wait at the resource gate.
+    // A config that cannot be read passes nothing through; the daemon reports it.
+    let config = GlobalConfig::load().ok();
+    if config
+        .as_ref()
+        .is_some_and(|config| config.passes_through(&args))
+    {
+        return run_real_cargo_directly(&args);
+    }
+    // The caller's environment goes with the job unless the config switches it off.
+    let env = config
+        .map_or(true, |config| config.forward_env)
+        .then(crate::ipc::caller_env);
+
     let project_dir = resolve_dir(None)?;
     let job_id = Uuid::new_v4().to_string();
 
@@ -212,6 +228,7 @@ async fn cmd_cargo_shim() -> Result<()> {
             project_dir,
             args,
             priority: None,
+            env,
         })
         .await?;
 
@@ -323,11 +340,15 @@ async fn cmd_run(args: Vec<String>, dir: Option<String>, priority_str: String) -
 
     let mut client = ShepherdClient::connect().await?;
 
+    let env = GlobalConfig::load()
+        .map_or(true, |config| config.forward_env)
+        .then(crate::ipc::caller_env);
     let msg = ClientMsg::Run {
         job_id: job_id.clone(),
         project_dir: project_dir.clone(),
         args: args.clone(),
         priority: Some(priority),
+        env,
     };
 
     match client.send_recv(&msg).await? {

@@ -150,6 +150,46 @@ Interactive controls allow you to manage the build queue in real-time. Use `Tab`
 - `shepherd config alias [--dir <path>] <name>` : Set display alias
 - `shepherd config child-jobs [--dir <path>] <N>` : Set per-project thread count
 
+### Passthrough: quick tools that skip the daemon
+
+When shepherd is installed as the `cargo` shim, every `cargo` call goes to the daemon and waits at its resource
+gates. A quick tool behind a cargo alias (for example `refs = "run -q -p refs --"`, called as `cargo refs show X`)
+should not wait behind builds. List such subcommands in the config file (`shepherd config-path`):
+
+```toml
+passthrough = ["refs", "code", "l10n"]
+```
+
+The shim then starts the real cargo itself for these calls: no queue, no CPU or RAM gate, no `CARGO_BUILD_JOBS`,
+and the call does not show up in `shepherd status`. Unlike a managed call it keeps the caller's environment
+variables and terminal.
+
+- The name is matched against the subcommand as typed (the first argument that is not `+toolchain`, an option or
+  an option's value), exactly. An alias is listed by its alias: `refs` matches `cargo refs …`, not
+  `cargo run -p refs`.
+- Calls without a subcommand (`cargo --version`, `cargo --list`) always pass through.
+- The shim reads the config on every call, so a change needs no daemon restart.
+- A listed tool that has to be rebuilt first is compiled outside the daemon's limits. Keep the list to small tools.
+- Default: empty, nothing with a subcommand passes through.
+
+### The caller's environment
+
+A managed call is started by the daemon, not by your shell. The shim (and `shepherd run`) therefore sends the
+caller's environment variables with the job, and the daemon starts cargo with them instead of its own:
+`RUST_LOG=debug cargo test`, `CARGO_TARGET_DIR=… cargo build`, `RUSTUP_TOOLCHAIN`, `PATH` and a project's own
+variables arrive as typed. Three variables are shepherd's:
+
+- `CARGO_BUILD_JOBS` is always the daemon's `child_jobs`; a caller cannot lift the thread limit.
+- `CARGO_TERM_COLOR` is `always` (the output goes through a pipe) unless the caller set `CARGO_TERM_COLOR` or
+  `NO_COLOR`.
+- `RUSTC_WRAPPER` is `sccache` when `use_sccache` is on, the daemon finds `sccache` on its own `PATH` and the
+  caller named no wrapper.
+
+Switch it off with `forward_env = false` in the config file: cargo then runs with the daemon's environment, as
+before. A daemon and a shim of different versions work together; a job without an environment (older shim) runs
+with the daemon's. Names and values that are not valid Unicode are converted lossily. The whole environment travels
+in the job message (some tens of kilobytes per call, same user, local pipe or socket).
+
 ---
 
 ## Branding Assets

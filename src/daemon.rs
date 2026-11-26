@@ -551,6 +551,7 @@ async fn runner_pool(
             let project_dir = queued_job.project_dir.clone();
             let args = queued_job.args.clone();
             let child_jobs = queued_job.child_jobs;
+            let caller_env = queued_job.env.clone();
             let alias = queued_job.alias.clone();
             let attached_tx = queued_job.attached_tx.clone();
 
@@ -590,6 +591,7 @@ async fn runner_pool(
                 &job_id,
                 child_jobs,
                 use_sccache,
+                caller_env.as_deref(),
                 attached_tx.clone(),
             )
             .await
@@ -693,6 +695,7 @@ where
                 project_dir,
                 args,
                 priority,
+                env,
             } => {
                 let (resolved_priority, alias, child_jobs) = {
                     let s = state.lock().await;
@@ -710,6 +713,7 @@ where
                     priority: resolved_priority,
                     queued_at: Utc::now(),
                     child_jobs,
+                    env,
                     attached_tx: None,
                 };
 
@@ -735,6 +739,7 @@ where
                 project_dir,
                 args,
                 priority,
+                env,
             } => {
                 let attached_job_id = job_id.clone();
                 let (attached_tx, mut attached_rx) = mpsc::unbounded_channel();
@@ -754,6 +759,7 @@ where
                     priority: resolved_priority,
                     queued_at: Utc::now(),
                     child_jobs,
+                    env,
                     attached_tx: Some(attached_tx),
                 };
 
@@ -1253,6 +1259,7 @@ mod tests {
             priority: crate::config::Priority::Normal,
             queued_at: Utc::now(),
             child_jobs: 2,
+            env: None,
             attached_tx: None,
         }
     }

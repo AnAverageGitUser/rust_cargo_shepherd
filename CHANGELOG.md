@@ -2,6 +2,23 @@
 
 All notable cargo-shepherd changes are recorded here.
 
+## Unreleased
+
+### Added
+- Config `passthrough`: a list of cargo subcommands the `cargo` shim runs directly with the real cargo instead of
+  sending them to the daemon (no queue, no resource gate, caller's environment kept). For quick tools behind cargo
+  aliases that must not wait behind builds. Calls without a subcommand (`cargo --version`) always pass through.
+  Default: empty. See README, "Passthrough".
+- The caller's environment variables travel with every job (`cargo` shim and `shepherd run`), and the daemon starts
+  cargo with them instead of its own, so `RUST_LOG=debug cargo test` and similar work through the shim.
+  `CARGO_BUILD_JOBS` stays the daemon's; `CARGO_TERM_COLOR=always` and `RUSTC_WRAPPER=sccache` are set only when the
+  caller did not decide them. Config `forward_env = false` restores the old behaviour. The IPC field is optional, so
+  an older shim or daemon still works with a newer counterpart.
+
+### Changed
+- Whether a wrapper is already named (`RUSTC_WRAPPER`) is now read from the environment the cargo process gets (the
+  caller's, when forwarded), not from the daemon's. `sccache` itself is still looked up on the daemon's `PATH`.
+
 ## 2026-07-12 - v1.2.1 — Audit fixes, rustfmt/clippy tooling, human cleanup
 
 Audit pass on the published tree. No architecture rewrite — the daemon + queue + IPC design stays.

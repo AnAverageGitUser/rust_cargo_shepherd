@@ -3,7 +3,7 @@
 //! stdout/stderr stream to tracing (and optionally to an attached client).
 //! `child_jobs` maps to `CARGO_BUILD_JOBS` for that invocation.
 
-use crate::ipc::{CargoOutputStream, DaemonMsg};
+use crate::ipc::{CallerEnv, CargoOutputStream, DaemonMsg};
 use anyhow::{Context, Result};
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -25,31 +25,29 @@ impl CargoRunner {
         job_id: &str,
         child_jobs: usize,
         use_sccache: bool,
+        caller_env: Option<&[(String, String)]>,
         attached_tx: Option<mpsc::UnboundedSender<DaemonMsg>>,
     ) -> Result<Self> {
         let dir = PathBuf::from(project_dir);
         let id = job_id.to_string();
-        let cj_str = child_jobs.to_string();
 
         let cargo_path = resolve_real_cargo()?;
         let mut cmd = Command::new(&cargo_path);
         cmd.args(args)
             .current_dir(&dir)
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            // Shepherd controls JOB-level concurrency (slots).
-            // child_jobs controls THREAD-level concurrency per cargo invocation.
-            // Together: slots × child_jobs = total rustc threads — tunable.
-            .env("CARGO_BUILD_JOBS", &cj_str)
-            .env("CARGO_TERM_COLOR", "always");
+            .stderr(std::process::Stdio::piped());
 
-        if use_sccache
-            && std::env::var_os("RUSTC_WRAPPER").is_none()
-            && command_exists_on_path("sccache")
-        {
-            cmd.env("RUSTC_WRAPPER", "sccache");
+        // The caller's environment, when it came with the job, replaces the daemon's;
+        // the variables shepherd owns are set on top (see `child_env`).
+        let inherited =
+            caller_env.map_or_else(crate::ipc::caller_env, <[(String, String)]>::to_vec);
+        let sccache = use_sccache && command_exists_on_path("sccache");
+        if sccache && !has_var(&inherited, "RUSTC_WRAPPER") {
             info!(job = %id, "sccache detected; enabling RUSTC_WRAPPER=sccache");
         }
+        cmd.env_clear()
+            .envs(child_env(&inherited, child_jobs, sccache));
 
         let mut child = cmd.spawn().with_context(|| {
             format!(
@@ -123,6 +121,48 @@ impl CargoRunner {
             );
         }
     }
+}
+
+/// Environment variable names compare without case on Windows (`Path` is `PATH`).
+fn same_name(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+fn has_var(env: &[(String, String)], name: &str) -> bool {
+    env.iter().any(|(n, _)| same_name(n, name))
+}
+
+/// The environment of a managed cargo process: `inherited` (the caller's, or the
+/// daemon's own when the job brought none) with the variables shepherd owns on top.
+///
+/// - `CARGO_BUILD_JOBS` is always `child_jobs`: the thread limit is the daemon's
+///   decision, a caller cannot lift it.
+/// - `CARGO_TERM_COLOR` is `always` (the output goes through a pipe, cargo would turn
+///   colour off) unless the inherited environment decides it: `CARGO_TERM_COLOR` or
+///   `NO_COLOR`.
+/// - `RUSTC_WRAPPER` is `sccache` when `sccache` is usable and the inherited
+///   environment names no wrapper.
+pub fn child_env(inherited: &[(String, String)], child_jobs: usize, sccache: bool) -> CallerEnv {
+    let mut env: CallerEnv = inherited
+        .iter()
+        .filter(|(name, _)| !same_name(name, "CARGO_BUILD_JOBS"))
+        .cloned()
+        .collect();
+    // Shepherd controls JOB-level concurrency (slots).
+    // child_jobs controls THREAD-level concurrency per cargo invocation.
+    // Together: slots × child_jobs = total rustc threads — tunable.
+    env.push(("CARGO_BUILD_JOBS".to_string(), child_jobs.to_string()));
+    if !has_var(inherited, "CARGO_TERM_COLOR") && !has_var(inherited, "NO_COLOR") {
+        env.push(("CARGO_TERM_COLOR".to_string(), "always".to_string()));
+    }
+    if sccache && !has_var(inherited, "RUSTC_WRAPPER") {
+        env.push(("RUSTC_WRAPPER".to_string(), "sccache".to_string()));
+    }
+    env
 }
 
 pub fn resolve_real_cargo() -> Result<PathBuf> {
@@ -235,5 +275,86 @@ mod tests {
         );
 
         assert!(!command_exists_on_path(&unique));
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    fn value<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        let mut found = env.iter().filter(|(n, _)| n == name);
+        let first = found.next().map(|(_, v)| v.as_str());
+        assert!(found.next().is_none(), "{name} is set once");
+        first
+    }
+
+    #[test]
+    fn the_caller_s_variables_reach_the_child() {
+        let child = child_env(
+            &env(&[
+                ("RUST_LOG", "debug"),
+                ("MY_WRITE_MODE", "write"),
+                ("PATH", "/caller/bin"),
+            ]),
+            4,
+            false,
+        );
+        assert_eq!(value(&child, "RUST_LOG"), Some("debug"));
+        assert_eq!(value(&child, "MY_WRITE_MODE"), Some("write"));
+        assert_eq!(value(&child, "PATH"), Some("/caller/bin"));
+    }
+
+    #[test]
+    fn the_thread_limit_is_the_daemon_s_whatever_the_caller_set() {
+        let child = child_env(&env(&[("CARGO_BUILD_JOBS", "64")]), 4, false);
+        assert_eq!(value(&child, "CARGO_BUILD_JOBS"), Some("4"));
+        let child = child_env(&env(&[]), 8, false);
+        assert_eq!(value(&child, "CARGO_BUILD_JOBS"), Some("8"));
+    }
+
+    #[test]
+    fn colour_is_forced_unless_the_caller_decided_it() {
+        assert_eq!(
+            value(&child_env(&env(&[]), 2, false), "CARGO_TERM_COLOR"),
+            Some("always")
+        );
+        let child = child_env(&env(&[("CARGO_TERM_COLOR", "never")]), 2, false);
+        assert_eq!(value(&child, "CARGO_TERM_COLOR"), Some("never"));
+        let child = child_env(&env(&[("NO_COLOR", "1")]), 2, false);
+        assert_eq!(value(&child, "CARGO_TERM_COLOR"), None);
+        assert_eq!(value(&child, "NO_COLOR"), Some("1"));
+    }
+
+    #[test]
+    fn sccache_wraps_rustc_only_when_usable_and_no_wrapper_is_named() {
+        assert_eq!(
+            value(&child_env(&env(&[]), 2, true), "RUSTC_WRAPPER"),
+            Some("sccache")
+        );
+        assert_eq!(
+            value(&child_env(&env(&[]), 2, false), "RUSTC_WRAPPER"),
+            None
+        );
+        let child = child_env(&env(&[("RUSTC_WRAPPER", "other")]), 2, true);
+        assert_eq!(value(&child, "RUSTC_WRAPPER"), Some("other"));
+    }
+
+    #[test]
+    fn a_spawned_cargo_sees_the_caller_s_environment_and_not_the_daemon_s() {
+        // The child's environment is built from the job's variables alone: a variable
+        // of this process that the caller did not send must not leak in.
+        let marker = format!("SHEPHERD_TEST_{}", std::process::id());
+        // SAFETY: the test names a variable no other test reads.
+        unsafe { std::env::set_var(&marker, "daemon") };
+        let child = child_env(&env(&[("ONLY_CALLER", "1")]), 2, false);
+        assert_eq!(value(&child, &marker), None);
+        assert_eq!(value(&child, "ONLY_CALLER"), Some("1"));
+        // without a caller's environment the daemon's own is the base
+        let own = crate::ipc::caller_env();
+        assert_eq!(value(&child_env(&own, 2, false), &marker), Some("daemon"));
+        unsafe { std::env::remove_var(&marker) };
     }
 }

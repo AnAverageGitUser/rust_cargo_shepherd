@@ -24,6 +24,8 @@ pub struct QueuedJob {
     pub queued_at: DateTime<Utc>,
     /// Per-invocation `CARGO_BUILD_JOBS`.
     pub child_jobs: usize,
+    /// The caller's environment for the cargo process; `None` = the daemon's own.
+    pub env: Option<crate::ipc::CallerEnv>,
     /// When set, the daemon streams lifecycle events back over this channel
     /// (used by the `cargo.exe` shim / `RunAttached`).
     pub attached_tx: Option<mpsc::UnboundedSender<DaemonMsg>>,
@@ -126,6 +128,7 @@ mod tests {
             priority,
             queued_at: Utc::now() + chrono::Duration::milliseconds(offset_ms),
             child_jobs: 2,
+            env: None,
             attached_tx: None,
         }
     }
