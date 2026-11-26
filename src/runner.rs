@@ -18,12 +18,14 @@ pub struct CargoRunner {
 }
 
 impl CargoRunner {
-    /// Spawn `cargo <args>` in `project_dir` with a capped rustc thread count.
+    /// Spawn `cargo <args>` in `project_dir` with the thread limits of `limits` set in
+    /// its environment (`args` are expected to be limited already, see
+    /// [`crate::limits::limit_args`]).
     pub async fn spawn(
         project_dir: &str,
         args: &[String],
         job_id: &str,
-        child_jobs: usize,
+        limits: &EnvLimits,
         use_sccache: bool,
         caller_env: Option<&[(String, String)]>,
         attached_tx: Option<mpsc::UnboundedSender<DaemonMsg>>,
@@ -39,7 +41,7 @@ impl CargoRunner {
             .stderr(std::process::Stdio::piped());
 
         // The caller's environment, when it came with the job, replaces the daemon's;
-        // the variables shepherd owns are set on top (see `child_env`).
+        // the variables shepherd owns are set on top (see `child_env_limited`).
         let inherited =
             caller_env.map_or_else(crate::ipc::caller_env, <[(String, String)]>::to_vec);
         let sccache = use_sccache && command_exists_on_path("sccache");
@@ -47,7 +49,7 @@ impl CargoRunner {
             info!(job = %id, "sccache detected; enabling RUSTC_WRAPPER=sccache");
         }
         cmd.env_clear()
-            .envs(child_env(&inherited, child_jobs, sccache));
+            .envs(child_env_limited(&inherited, limits, sccache));
 
         let mut child = cmd.spawn().with_context(|| {
             format!(
@@ -97,7 +99,15 @@ impl CargoRunner {
             });
         }
 
-        info!(job = %id, pid, ?dir, ?cargo_path, jobs = child_jobs, "cargo spawned");
+        info!(
+            job = %id,
+            pid,
+            ?dir,
+            ?cargo_path,
+            jobs = limits.jobs,
+            test_threads = ?limits.test_threads,
+            "cargo spawned"
+        );
         Ok(Self { pid, child })
     }
 
@@ -124,7 +134,7 @@ impl CargoRunner {
 }
 
 /// Environment variable names compare without case on Windows (`Path` is `PATH`).
-fn same_name(a: &str, b: &str) -> bool {
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
     if cfg!(windows) {
         a.eq_ignore_ascii_case(b)
     } else {
@@ -136,26 +146,83 @@ fn has_var(env: &[(String, String)], name: &str) -> bool {
     env.iter().any(|(n, _)| same_name(n, name))
 }
 
+/// The thread limits a managed cargo process gets through its environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvLimits {
+    /// `CARGO_BUILD_JOBS`.
+    pub jobs: usize,
+    /// The test-thread limit and the variables that carry it (`RUST_TEST_THREADS`,
+    /// `NEXTEST_TEST_THREADS`); `None` leaves them as the caller set them.
+    pub test_threads: Option<usize>,
+    pub test_thread_vars: &'static [&'static str],
+    /// Thread-pool variables (`RAYON_NUM_THREADS`) with their limits.
+    pub pools: Vec<(String, usize)>,
+}
+
+impl EnvLimits {
+    #[cfg(test)]
+    pub fn jobs_only(jobs: usize) -> Self {
+        Self {
+            jobs,
+            test_threads: None,
+            test_thread_vars: &[],
+            pools: Vec::new(),
+        }
+    }
+}
+
 /// The environment of a managed cargo process: `inherited` (the caller's, or the
 /// daemon's own when the job brought none) with the variables shepherd owns on top.
 ///
-/// - `CARGO_BUILD_JOBS` is always `child_jobs`: the thread limit is the daemon's
-///   decision, a caller cannot lift it.
+/// - `CARGO_BUILD_JOBS` is always `limits.jobs`: the thread limit is the daemon's
+///   decision, a caller cannot lift it (the daemon has already folded a caller's lower
+///   value into the grant).
+/// - The test-thread variables of the call's kind (`RUST_TEST_THREADS`,
+///   `NEXTEST_TEST_THREADS`) are the test grant, when there is one.
+/// - Each configured pool variable (`RAYON_NUM_THREADS`) is the caller's value when it
+///   is a positive number not above its limit, else the limit.
 /// - `CARGO_TERM_COLOR` is `always` (the output goes through a pipe, cargo would turn
 ///   colour off) unless the inherited environment decides it: `CARGO_TERM_COLOR` or
 ///   `NO_COLOR`.
 /// - `RUSTC_WRAPPER` is `sccache` when `sccache` is usable and the inherited
 ///   environment names no wrapper.
-pub fn child_env(inherited: &[(String, String)], child_jobs: usize, sccache: bool) -> CallerEnv {
+pub fn child_env_limited(
+    inherited: &[(String, String)],
+    limits: &EnvLimits,
+    sccache: bool,
+) -> CallerEnv {
+    let test_vars: &[&str] = if limits.test_threads.is_some() {
+        limits.test_thread_vars
+    } else {
+        &[]
+    };
+    let owned = |name: &str| {
+        same_name(name, "CARGO_BUILD_JOBS")
+            || test_vars.iter().any(|var| same_name(name, var))
+            || limits.pools.iter().any(|(var, _)| same_name(name, var))
+    };
     let mut env: CallerEnv = inherited
         .iter()
-        .filter(|(name, _)| !same_name(name, "CARGO_BUILD_JOBS"))
+        .filter(|(name, _)| !owned(name))
         .cloned()
         .collect();
-    // Shepherd controls JOB-level concurrency (slots).
-    // child_jobs controls THREAD-level concurrency per cargo invocation.
-    // Together: slots × child_jobs = total rustc threads — tunable.
-    env.push(("CARGO_BUILD_JOBS".to_string(), child_jobs.to_string()));
+    // Shepherd controls JOB-level concurrency (slots and the load target) and the
+    // THREAD-level concurrency per cargo invocation through these variables.
+    env.push(("CARGO_BUILD_JOBS".to_string(), limits.jobs.to_string()));
+    if let Some(test_threads) = limits.test_threads {
+        for var in test_vars {
+            env.push(((*var).to_string(), test_threads.to_string()));
+        }
+    }
+    for (var, limit) in &limits.pools {
+        let caller = inherited
+            .iter()
+            .rev()
+            .find(|(name, _)| same_name(name, var))
+            .map(|(_, value)| value.as_str());
+        let value = crate::limits::limited_pool_value(caller, *limit);
+        env.push((var.clone(), value.to_string()));
+    }
     if !has_var(inherited, "CARGO_TERM_COLOR") && !has_var(inherited, "NO_COLOR") {
         env.push(("CARGO_TERM_COLOR".to_string(), "always".to_string()));
     }
@@ -260,6 +327,12 @@ fn executable_extensions(_command: &str) -> Vec<OsString> {
     vec![OsString::new()]
 }
 
+/// [`child_env_limited`] with a compile-job limit only.
+#[cfg(test)]
+pub fn child_env(inherited: &[(String, String)], child_jobs: usize, sccache: bool) -> CallerEnv {
+    child_env_limited(inherited, &EnvLimits::jobs_only(child_jobs), sccache)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,6 +413,51 @@ mod tests {
         );
         let child = child_env(&env(&[("RUSTC_WRAPPER", "other")]), 2, true);
         assert_eq!(value(&child, "RUSTC_WRAPPER"), Some("other"));
+    }
+
+    #[test]
+    fn test_threads_and_pools_are_limited_through_the_environment() {
+        let limits = EnvLimits {
+            jobs: 6,
+            test_threads: Some(4),
+            test_thread_vars: &["NEXTEST_TEST_THREADS"],
+            pools: vec![
+                ("RAYON_NUM_THREADS".to_string(), 2),
+                ("TOKIO_WORKER_THREADS".to_string(), 3),
+            ],
+        };
+        let child = child_env_limited(
+            &env(&[
+                ("NEXTEST_TEST_THREADS", "25"),
+                ("RUST_TEST_THREADS", "9"),
+                ("RAYON_NUM_THREADS", "1"),
+                ("TOKIO_WORKER_THREADS", "0"),
+            ]),
+            &limits,
+            false,
+        );
+        assert_eq!(value(&child, "CARGO_BUILD_JOBS"), Some("6"));
+        assert_eq!(value(&child, "NEXTEST_TEST_THREADS"), Some("4"));
+        // not this kind's variable: left as the caller set it
+        assert_eq!(value(&child, "RUST_TEST_THREADS"), Some("9"));
+        // a lower caller value stays, an invalid one is replaced
+        assert_eq!(value(&child, "RAYON_NUM_THREADS"), Some("1"));
+        assert_eq!(value(&child, "TOKIO_WORKER_THREADS"), Some("3"));
+
+        // without a test limit the test variables pass as they are
+        let child = child_env_limited(
+            &env(&[("NEXTEST_TEST_THREADS", "25")]),
+            &EnvLimits {
+                test_threads: None,
+                ..limits.clone()
+            },
+            false,
+        );
+        assert_eq!(value(&child, "NEXTEST_TEST_THREADS"), Some("25"));
+        // pool variables are set only when configured
+        let child = child_env_limited(&env(&[]), &EnvLimits::jobs_only(2), false);
+        assert_eq!(value(&child, "RAYON_NUM_THREADS"), None);
+        assert_eq!(value(&child, "NEXTEST_TEST_THREADS"), None);
     }
 
     #[test]

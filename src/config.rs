@@ -7,6 +7,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 // ─────────────────────────── Priority ────────────────────────────────────────
@@ -178,6 +179,54 @@ pub struct GlobalConfig {
     #[serde(default = "default_forward_env")]
     pub forward_env: bool,
 
+    // ── Load target (all optional; absent = the slot and gate behaviour above) ──
+    /// Machine CPU load in percent the daemon steers towards. When set, new calls are
+    /// started and sized from a thread budget (`target_cpu_pct` of the logical CPUs)
+    /// and the measured load instead of the `max_cpu_pct` gate and a fixed
+    /// `child_jobs`. Absent: no load target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_cpu_pct: Option<f32>,
+
+    /// Load target: the fewest threads a call is started with. A call waits while not
+    /// even this many are free (but see `idle_start_secs`).
+    #[serde(default = "default_min_threads")]
+    pub min_threads: usize,
+
+    /// Load target: the most threads (compile jobs, test threads) one call gets.
+    /// Absent: `child_jobs`. A project's `child_jobs` overrides it for that project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_threads: Option<usize>,
+
+    /// Upper limit of test threads per call: test processes at once of
+    /// `cargo nextest run`, libtest threads of `cargo test` / `cargo bench`. Without a
+    /// load target this is the fixed limit (absent: tests are not limited); with one,
+    /// the call's allotment is further capped by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_threads: Option<usize>,
+
+    /// Load target: after a start, the next call waits this long, and a call this young
+    /// counts with its full grant even where the load reading does not show it yet.
+    #[serde(default = "default_settle_ms")]
+    pub settle_ms: u64,
+
+    /// Load target: the bounded wait. The call at the head of the queue that has waited
+    /// this long (since it was queued or since the last start, whichever is later)
+    /// starts with `min_threads` even when the measured load is above the target,
+    /// provided nothing managed runs or the booked threads leave room for it.
+    #[serde(default = "default_idle_start_secs")]
+    pub idle_start_secs: u64,
+
+    /// Load target: subcommands charged by their measured use once settled, instead of
+    /// their full grant; for long calls that are mostly idle (`cargo run` of a server).
+    #[serde(default = "default_measured_charge")]
+    pub measured_charge: Vec<String>,
+
+    /// Thread-pool variables of the programs and tests themselves, set on every managed
+    /// call to at most the given number (a caller's lower positive value is kept), for
+    /// example `RAYON_NUM_THREADS = 2`. Only what is listed is set. Default: none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pool_threads: BTreeMap<String, usize>,
+
     /// Per-project overrides. Matched by canonicalized path prefix.
     #[serde(default)]
     pub projects: Vec<ProjectConfig>,
@@ -204,16 +253,44 @@ impl Default for GlobalConfig {
             herd_max_active: 1,
             passthrough: Vec::new(),
             forward_env: default_forward_env(),
+            target_cpu_pct: None,
+            min_threads: default_min_threads(),
+            max_threads: None,
+            test_threads: None,
+            settle_ms: default_settle_ms(),
+            idle_start_secs: default_idle_start_secs(),
+            measured_charge: default_measured_charge(),
+            pool_threads: BTreeMap::new(),
             projects: Vec::new(),
         }
     }
 }
 
+fn default_min_threads() -> usize {
+    2
+}
+
+fn default_settle_ms() -> u64 {
+    3000
+}
+
+fn default_idle_start_secs() -> u64 {
+    20
+}
+
+fn default_measured_charge() -> Vec<String> {
+    vec!["run".to_string(), "r".to_string()]
+}
+
 impl GlobalConfig {
     // ── Path helpers ──────────────────────────────────────────────────────────
 
-    /// Platform-correct path to the config file.
+    /// Platform-correct path to the config file; `SHEPHERD_CONFIG` names another one
+    /// (for trying a second daemon beside the installed one).
     pub fn config_path() -> Result<PathBuf> {
+        if let Some(path) = std::env::var_os("SHEPHERD_CONFIG").filter(|p| !p.is_empty()) {
+            return Ok(PathBuf::from(path));
+        }
         let base = dirs::config_dir().context("Cannot determine config directory for this OS")?;
         Ok(base.join("shepherd").join("config.toml"))
     }
@@ -315,6 +392,21 @@ impl GlobalConfig {
         self.project_for(project_dir)
             .and_then(|p| p.child_jobs)
             .unwrap_or(self.child_jobs)
+    }
+
+    /// Load target: the most threads one call from `project_dir` gets (the project's
+    /// `child_jobs`, else `max_threads`, else the global `child_jobs`).
+    pub fn max_threads_for(&self, project_dir: &str) -> usize {
+        self.project_for(project_dir)
+            .and_then(|p| p.child_jobs)
+            .or(self.max_threads)
+            .unwrap_or(self.child_jobs)
+            .max(1)
+    }
+
+    /// Whether `subcommand` is charged by measured use (`measured_charge`).
+    pub fn is_measured_charge(&self, subcommand: Option<&str>) -> bool {
+        subcommand.is_some_and(|sub| self.measured_charge.iter().any(|name| name == sub))
     }
 
     // ── Mutations (saved immediately) ─────────────────────────────────────────
@@ -424,6 +516,18 @@ impl GlobalConfig {
             .min(self.herd_ram_pause_pct.saturating_sub_f64(1.0));
         self.herd_scan_ms = self.herd_scan_ms.max(100);
         self.herd_max_active = self.herd_max_active.max(1);
+        self.target_cpu_pct = self
+            .target_cpu_pct
+            .filter(|pct| pct.is_finite() && *pct > 0.0)
+            .map(|pct| pct.min(100.0));
+        self.min_threads = self.min_threads.max(1);
+        self.max_threads = self.max_threads.map(|max| max.max(1));
+        self.test_threads = self.test_threads.map(|max| max.max(1));
+        self.settle_ms = self.settle_ms.min(60_000);
+        self.pool_threads.retain(|name, threads| {
+            *threads = (*threads).max(1);
+            !name.is_empty() && !name.contains('=')
+        });
         for project in &mut self.projects {
             if let Some(child_jobs) = project.child_jobs {
                 project.child_jobs = Some(normalize_child_jobs(child_jobs));
@@ -493,15 +597,22 @@ const CARGO_OPTIONS_WITH_VALUE: [&str; 5] = ["--color", "--config", "-Z", "-C", 
 /// when the call has no subcommand (`cargo --version`, `cargo -V`, `cargo --list`,
 /// a bare `cargo`).
 pub fn cargo_subcommand(args: &[String]) -> Option<&str> {
-    let mut args = args.iter().map(String::as_str).peekable();
-    if args.peek().is_some_and(|first| first.starts_with('+')) {
-        args.next();
+    cargo_subcommand_index(args).map(|index| args[index].as_str())
+}
+
+/// Index of the subcommand in `args` (see [`cargo_subcommand`]).
+pub fn cargo_subcommand_index(args: &[String]) -> Option<usize> {
+    let mut index = 0;
+    if args.first().is_some_and(|first| first.starts_with('+')) {
+        index = 1;
     }
-    while let Some(arg) = args.next() {
-        if CARGO_OPTIONS_WITH_VALUE.contains(&arg) {
-            args.next();
+    while let Some(arg) = args.get(index) {
+        if CARGO_OPTIONS_WITH_VALUE.contains(&arg.as_str()) {
+            index += 2;
         } else if !arg.starts_with('-') {
-            return Some(arg);
+            return Some(index);
+        } else {
+            index += 1;
         }
     }
     None
@@ -610,6 +721,63 @@ mod tests {
         let newer = format!("{older}passthrough = [\"refs\"]\n");
         let config: GlobalConfig = toml::from_str(&newer).expect("a config with the list loads");
         assert_eq!(config.passthrough, vec!["refs".to_string()]);
+    }
+
+    #[test]
+    fn without_the_load_target_keys_there_is_no_load_target() {
+        let older = "slots = 0
+max_cpu_pct = 90.0
+max_ram_pct = 85.0
+child_jobs = 8
+                     log_level = \"info\"
+ui_refresh_ms = 500
+";
+        let mut config: GlobalConfig = toml::from_str(older).expect("an older config file loads");
+        config.normalize_loaded_values();
+        assert_eq!(config.target_cpu_pct, None);
+        assert_eq!(config.test_threads, None);
+        assert!(config.pool_threads.is_empty());
+        assert_eq!(
+            config.max_threads_for("/nowhere"),
+            8,
+            "child_jobs is the maximum"
+        );
+    }
+
+    #[test]
+    fn the_load_target_keys_load_normalize_and_save() {
+        let text = "slots = 0
+max_cpu_pct = 90.0
+max_ram_pct = 85.0
+child_jobs = 8
+                    log_level = \"info\"
+ui_refresh_ms = 500
+target_cpu_pct = 180.0
+                    min_threads = 0
+max_threads = 12
+test_threads = 8
+                    measured_charge = [\"run\"]
+[pool_threads]
+RAYON_NUM_THREADS = 0
+                    [[projects]]
+path = \"/p\"
+child_jobs = 4
+";
+        let mut config: GlobalConfig = toml::from_str(text).expect("the keys load");
+        config.normalize_loaded_values();
+        assert_eq!(config.target_cpu_pct, Some(100.0));
+        assert_eq!(config.min_threads, 1);
+        assert_eq!(config.max_threads_for("/nowhere"), 12);
+        assert_eq!(config.test_threads, Some(8));
+        assert_eq!(config.pool_threads.get("RAYON_NUM_THREADS"), Some(&1));
+        assert!(config.is_measured_charge(Some("run")));
+        assert!(!config.is_measured_charge(Some("r")));
+        // a pool table before the projects' array of tables serializes and reads back
+        let saved = toml::to_string_pretty(&config).expect("serializes");
+        let back: GlobalConfig = toml::from_str(&saved).expect("reads back");
+        assert_eq!(back.pool_threads, config.pool_threads);
+        assert_eq!(back.projects.len(), 1);
+        assert_eq!(back.target_cpu_pct, Some(100.0));
     }
 
     #[test]

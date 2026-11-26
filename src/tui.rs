@@ -709,11 +709,21 @@ fn render_running_panel(frame: &mut Frame, app: &mut App, area: Rect) {
         Style::default().fg(Color::DarkGray)
     };
 
-    let title = format!(
+    let mut title = format!(
         " RUNNING [{}/{}] ",
         app.report.slots_active,
         slot_limit_label(app.report.slots_total),
     );
+    if let Some(budget) = &app.report.budget {
+        title.push_str(&format!(
+            "· budget {:.0}% booked {:.1}/{:.1} load {:.1} free {} ",
+            budget.target_cpu_pct,
+            budget.booked_threads,
+            budget.budget_threads,
+            budget.load_threads,
+            budget.free_threads,
+        ));
+    }
 
     let block = Block::default()
         .title(title)
@@ -754,7 +764,7 @@ fn render_running_panel(frame: &mut Frame, app: &mut App, area: Rect) {
                 RunningJobSource::ExternalRust => Color::LightYellow,
             };
 
-            ListItem::new(vec![
+            let mut lines = vec![
                 Line::from(vec![
                     Span::styled(
                         "● ",
@@ -777,7 +787,14 @@ fn render_running_panel(frame: &mut Frame, app: &mut App, area: Rect) {
                     format!("  {} · {} · {}", pid, elapsed, source),
                     Style::default().fg(Color::DarkGray),
                 )]),
-            ])
+            ];
+            if let Some(grant) = &job.grant {
+                lines.push(Line::from(vec![Span::styled(
+                    format!("  {}", crate::grant_label(grant)),
+                    Style::default().fg(Color::DarkGray),
+                )]));
+            }
+            ListItem::new(lines)
         })
         .collect();
 

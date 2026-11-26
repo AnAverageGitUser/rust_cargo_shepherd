@@ -12,9 +12,13 @@ use std::path::PathBuf;
 /// Unix domain socket path for the daemon.
 ///
 /// Prefer the per-user runtime directory so multiple users (and sandboxes)
-/// do not collide on a world-writable `/tmp` socket.
+/// do not collide on a world-writable `/tmp` socket. `SHEPHERD_SOCKET` names another
+/// path (for trying a second daemon beside the installed one).
 #[cfg(unix)]
 pub fn socket_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("SHEPHERD_SOCKET").filter(|p| !p.is_empty()) {
+        return PathBuf::from(path);
+    }
     if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
         if !runtime.trim().is_empty() {
             return PathBuf::from(runtime).join("cargo-shepherd.sock");
@@ -23,10 +27,20 @@ pub fn socket_path() -> PathBuf {
     PathBuf::from("/tmp/cargo-shepherd.sock")
 }
 
-/// Windows named pipe name.
+/// Windows named pipe name; `SHEPHERD_PIPE` names another one (for trying a second
+/// daemon beside the installed one: daemon, shim and CLI must all see the same value).
 #[cfg(windows)]
 pub fn pipe_name() -> String {
-    r"\\.\pipe\cargo-shepherd".to_string()
+    match std::env::var("SHEPHERD_PIPE") {
+        Ok(name) if !name.trim().is_empty() => {
+            if name.starts_with(r"\\") {
+                name
+            } else {
+                format!(r"\\.\pipe\{name}")
+            }
+        }
+        _ => r"\\.\pipe\cargo-shepherd".to_string(),
+    }
 }
 
 /// A caller's environment variables as name and value pairs, sent with a job so the
@@ -199,6 +213,45 @@ pub struct StatusReport {
     pub herd_max_active: usize,
     pub herd_active_external: usize,
     pub herd_held_external: usize,
+    /// The load target's budget; `None` without a load target (or from an older daemon).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<BudgetReport>,
+}
+
+/// The thread budget of the load target at the time of a status report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BudgetReport {
+    pub target_cpu_pct: f32,
+    pub cpus: usize,
+    /// `target_cpu_pct` of `cpus`, in threads.
+    pub budget_threads: f32,
+    /// Threads booked by the running managed calls.
+    pub booked_threads: f32,
+    /// Measured machine load in threads, plus what settling calls do not show yet.
+    pub load_threads: f32,
+    /// Whole threads free for a new call.
+    pub free_threads: usize,
+}
+
+/// What a running managed call was given.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrantReport {
+    /// Kind of call (`build`, `test`, `nextest-run`, `run`, ...).
+    pub kind: String,
+    /// Compile jobs (`CARGO_BUILD_JOBS`, `-j`).
+    pub jobs: usize,
+    /// Test threads, when limited.
+    #[serde(default)]
+    pub test_threads: Option<usize>,
+    /// Threads booked for it in the load target's budget (`None` without one).
+    #[serde(default)]
+    pub charge: Option<f32>,
+    /// Measured CPU use of its process tree, in threads.
+    #[serde(default)]
+    pub measured_threads: Option<f32>,
+    /// Started after the bounded wait, with the minimum.
+    #[serde(default)]
+    pub forced: bool,
 }
 
 impl StatusReport {
@@ -218,6 +271,7 @@ impl StatusReport {
             herd_max_active: 1,
             herd_active_external: 0,
             herd_held_external: 0,
+            budget: None,
         }
     }
 }
@@ -233,6 +287,10 @@ pub struct RunningJob {
     pub started_at: DateTime<Utc>,
     /// Computed by the daemon at snapshot time.
     pub elapsed_ms: u64,
+    /// What a managed call was given; `None` for adopted external processes and from
+    /// an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<GrantReport>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,6 +376,18 @@ mod tests {
         assert!(!line.contains('\n'), "one message stays one line");
         match serde_json::from_str::<ClientMsg>(&line).expect("parses") {
             ClientMsg::RunAttached { env: back, .. } => assert_eq!(back, Some(env)),
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_status_report_of_an_older_daemon_still_parses() {
+        let line = r#"{"type":"status_report","report":{"running":[{"job_id":"j","project_dir":"/p","alias":"p","args":["check"],"pid":1,"source":"sheppard","started_at":"2026-01-01T00:00:00Z","elapsed_ms":5}],"queued":[],"slots_total":0,"slots_active":1,"cpu_pct":1.0,"ram_pct":2.0,"herd_unmanaged":false,"herd_ram_pause_pct":75.0,"herd_ram_resume_pct":70.0,"herd_scan_ms":250,"herd_max_active":1,"herd_active_external":0,"herd_held_external":0}}"#;
+        match serde_json::from_str::<DaemonMsg>(line).expect("the older form parses") {
+            DaemonMsg::StatusReport { report } => {
+                assert!(report.budget.is_none());
+                assert!(report.running[0].grant.is_none());
+            }
             other => panic!("unexpected message: {other:?}"),
         }
     }

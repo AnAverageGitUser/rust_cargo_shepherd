@@ -14,10 +14,30 @@ All notable cargo-shepherd changes are recorded here.
   `CARGO_BUILD_JOBS` stays the daemon's; `CARGO_TERM_COLOR=always` and `RUSTC_WRAPPER=sccache` are set only when the
   caller did not decide them. Config `forward_env = false` restores the old behaviour. The IPC field is optional, so
   an older shim or daemon still works with a newer counterpart.
+- Thread limits for every known kind of call: compile jobs also through `-j` / `--jobs` / `--config build.jobs=`
+  (and nextest's `--build-jobs`), test threads of `cargo nextest run` (`NEXTEST_TEST_THREADS`, `-j`, `--jobs`,
+  `--test-threads`) and of `cargo test` / `cargo bench` (`RUST_TEST_THREADS`, `-- --test-threads`). A caller's
+  value above the grant is replaced, a lower one kept. Test threads are limited when `test_threads` or a load
+  target is configured. See README, "Thread limits".
+- Config `pool_threads`: thread-pool variables (`RAYON_NUM_THREADS`, `TOKIO_WORKER_THREADS`, …) set on every managed
+  call to at most the given number. Default: none.
+- Load target (`target_cpu_pct`, `min_threads`, `max_threads`, `settle_ms`, `idle_start_secs`,
+  `measured_charge`): the daemon starts and sizes calls from a thread budget and the measured load, in queue order,
+  with a settling pause after each start, a bounded wait for the head of the queue, and idle `cargo run` calls
+  charged by their measured use. Without `target_cpu_pct` the scheduling is as before. See README, "Load target".
+- `shepherd status` and the TUI show per running call its grant (kind, compile jobs, test threads, charge, measured
+  use), the budget, and why each queued call waits. The IPC fields are optional both ways.
+- `SHEPHERD_PIPE` / `SHEPHERD_SOCKET` and `SHEPHERD_CONFIG` name another pipe or socket and config file, to try a
+  second daemon beside the installed one.
 
 ### Changed
 - Whether a wrapper is already named (`RUSTC_WRAPPER`) is now read from the environment the cargo process gets (the
   caller's, when forwarded), not from the daemon's. `sccache` itself is still looked up on the daemon's `PATH`.
+- An explicit `-j N` / `--jobs N` (or `--config build.jobs=N`) above `child_jobs` no longer beats the limit: it is
+  rewritten to the grant. A caller's `CARGO_BUILD_JOBS` lower than `child_jobs` is now kept instead of raised.
+- A running call is registered by the scheduler when it is started, not by the runner a moment later, so status and
+  budget see it at once. The queued call at the head of the queue reports why it waits (slots, RAM, CPU, budget,
+  settling), the others that they are in line.
 
 ## 2026-07-12 - v1.2.1 — Audit fixes, rustfmt/clippy tooling, human cleanup
 

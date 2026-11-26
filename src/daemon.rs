@@ -2,13 +2,15 @@
 //!
 //! Layout:
 //! - `SharedState` holds the queue, running map, config, and resource monitor
-//! - a scheduler loop pops the highest-priority job when slots + CPU/RAM allow
+//! - a scheduler loop pops the highest-priority job when slots + CPU/RAM allow, or,
+//!   with a load target, when the thread budget has room (`crate::budget`); it sizes
+//!   the call and limits its threads (`crate::limits`)
 //! - a runner pool spawns `cargo` and streams output for attached clients
 //! - platform listeners accept NDJSON messages (Unix socket / Windows pipe)
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::Utc;
@@ -16,14 +18,16 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Mutex, Notify};
 use tracing::{error, info};
 
-use crate::config::{slot_limit_label, GlobalConfig};
+use crate::budget::{self, Admission, CallLoad, Candidate, LoadView, Situation};
+use crate::config::{cargo_subcommand, slot_limit_label, GlobalConfig, Priority};
 use crate::ipc::{
-    ClientMsg, DaemonMsg, QueuedJobSnapshot, QueuedJobSource, RunningJob, RunningJobSource,
-    StatusReport,
+    BudgetReport, ClientMsg, DaemonMsg, GrantReport, QueuedJobSnapshot, QueuedJobSource,
+    RunningJob, RunningJobSource, StatusReport,
 };
+use crate::limits::{limit_args, request, CallKind, Grant};
 use crate::monitor::ResourceMonitor;
 use crate::queue::{PriorityQueue, QueuedJob};
-use crate::runner::CargoRunner;
+use crate::runner::{CargoRunner, EnvLimits};
 
 // ─────────────────────────── Shared state ────────────────────────────────────
 
@@ -32,12 +36,45 @@ struct RunningEntry {
     kill_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
+/// What a running managed call was given and how much it uses.
+struct CallState {
+    kind: CallKind,
+    grant: Grant,
+    /// Charged by measured use once settled (`measured_charge`).
+    measured_charge: bool,
+    started: Instant,
+    /// Measured use of its process tree in threads, smoothed, and its decaying peak.
+    measured: f32,
+    measured_peak: f32,
+    /// Started after the bounded wait.
+    forced: bool,
+}
+
+/// A started call on its way to the runner pool.
+struct Launch {
+    job: QueuedJob,
+    /// The call's arguments with its thread options limited.
+    args: Vec<String>,
+    limits: EnvLimits,
+    kill_rx: tokio::sync::oneshot::Receiver<()>,
+}
+
 struct SharedState {
     running: HashMap<String, RunningEntry>, // job_id → entry
     queue: PriorityQueue,
     active: usize,
     config: GlobalConfig,
     monitor: ResourceMonitor,
+    /// Grants and measured use of the running managed calls (`job_id` → state).
+    loads: HashMap<String, CallState>,
+    /// Logical CPUs.
+    cpus: usize,
+    /// Smoothed machine CPU load in threads; `None` before the first reading.
+    machine_load: Option<f32>,
+    last_tick: Option<Instant>,
+    last_start: Option<Instant>,
+    /// Why the head of the queue waits: (`job_id`, reason).
+    head_reason: Option<(String, String)>,
 }
 
 impl SharedState {
@@ -48,7 +85,270 @@ impl SharedState {
             active: 0,
             config,
             monitor: ResourceMonitor::new(),
+            loads: HashMap::new(),
+            cpus: std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+            machine_load: None,
+            last_tick: None,
+            last_start: None,
+            head_reason: None,
         }
+    }
+
+    fn settle(&self) -> Duration {
+        Duration::from_millis(self.config.settle_ms)
+    }
+
+    /// Fold the monitor's last reading into the smoothed machine load and each running
+    /// call's measured use. Called once per scheduler tick, after `monitor.refresh()`.
+    fn update_measurements(&mut self) {
+        let now = Instant::now();
+        let dt = self
+            .last_tick
+            .map_or(Duration::from_secs(1), |last| now.duration_since(last));
+        self.last_tick = Some(now);
+
+        let sample = self.monitor.cpu_usage() / 100.0 * self.cpus as f32;
+        self.machine_load = Some(match self.machine_load {
+            Some(previous) => budget::smooth(previous, sample, dt, budget::MACHINE_LOAD_TAU),
+            None => sample,
+        });
+
+        let roots: Vec<(String, u32)> = self
+            .running
+            .iter()
+            .filter(|(_, entry)| entry.job.pid > 0)
+            .map(|(id, entry)| (id.clone(), entry.job.pid))
+            .collect();
+        let pids: Vec<u32> = roots.iter().map(|(_, pid)| *pid).collect();
+        let usage = self.monitor.tree_cpu_threads(&pids);
+        for (id, pid) in roots {
+            let sample = usage.get(&pid).copied().unwrap_or(0.0);
+            if let Some(call) = self.loads.get_mut(&id) {
+                call.measured = budget::smooth(call.measured, sample, dt, budget::CALL_LOAD_TAU);
+                call.measured_peak =
+                    budget::peak(call.measured_peak, sample, dt, budget::CALL_PEAK_TAU);
+            }
+        }
+    }
+
+    fn call_loads(&self) -> Vec<CallLoad> {
+        self.loads
+            .values()
+            .map(|call| CallLoad {
+                grant_threads: call.grant.threads(),
+                measured: call.measured,
+                measured_peak: call.measured_peak,
+                age: call.started.elapsed(),
+                measured_charge: call.measured_charge,
+            })
+            .collect()
+    }
+
+    /// The load target's budget now; `None` without a load target.
+    fn load_view(&self) -> Option<LoadView> {
+        let target = self.config.target_cpu_pct?;
+        let machine = self
+            .machine_load
+            .unwrap_or_else(|| self.monitor.cpu_usage() / 100.0 * self.cpus as f32);
+        Some(LoadView::new(
+            budget::budget_threads(target, self.cpus),
+            &self.call_loads(),
+            machine,
+            self.settle(),
+        ))
+    }
+
+    /// The decision for the head of the queue: `None` when the queue is empty, else
+    /// the grant it starts with (and whether after the bounded wait), or why it waits.
+    fn head_decision(&self) -> Option<Result<(CallKind, Grant, bool), String>> {
+        let head = self.queue.peek()?;
+        let adopted_external = self.monitor.active_external_count();
+        let active_builds = self.active + adopted_external;
+
+        if self.config.slots != 0 && active_builds >= self.config.slots {
+            return Some(Err(format!(
+                "all {} slots busy",
+                slot_limit_label(self.config.slots)
+            )));
+        }
+        let ram = self.monitor.ram_usage_pct();
+        if ram >= self.config.max_ram_pct {
+            return Some(Err(format!(
+                "RAM {:.0}% at or above max_ram_pct {:.0}%",
+                ram, self.config.max_ram_pct
+            )));
+        }
+        // Background jobs only start when the machine has no managed or
+        // herded-active builds. Higher priorities still go first via the queue.
+        if head.priority == Priority::Background && active_builds > 0 {
+            return Some(Err("background: waits until no build runs".to_string()));
+        }
+
+        let kind = CallKind::of(&head.args);
+        let own_env;
+        let env = if let Some(env) = &head.env {
+            env.as_slice()
+        } else {
+            own_env = crate::ipc::caller_env();
+            own_env.as_slice()
+        };
+        let asked = request(kind, &head.args, env, self.cpus);
+        let test_cap = |allotment: usize| -> Option<usize> {
+            let asked_tests = asked.test_threads?;
+            match (self.config.target_cpu_pct, self.config.test_threads) {
+                (Some(_), cap) => Some(allotment.min(cap.unwrap_or(allotment)).min(asked_tests)),
+                (None, Some(cap)) => Some(cap.min(asked_tests)),
+                (None, None) => None,
+            }
+        };
+
+        let Some(view) = self.load_view() else {
+            // No load target: the CPU gate and the fixed `child_jobs`, as before.
+            let cpu = self.monitor.cpu_usage();
+            if !self.can_start_another() {
+                return Some(Err(format!(
+                    "CPU {:.0}% at or above max_cpu_pct {:.0}%",
+                    cpu, self.config.max_cpu_pct
+                )));
+            }
+            let grant = Grant {
+                jobs: head.child_jobs.max(1).min(asked.jobs),
+                test_threads: test_cap(head.child_jobs),
+            };
+            return Some(Ok((kind, grant, false)));
+        };
+
+        let max_threads = self.config.max_threads_for(&head.project_dir);
+        let wanted_tests = asked
+            .test_threads
+            .map_or(0, |t| t.min(self.config.test_threads.unwrap_or(t)));
+        let candidate = Candidate::new(
+            self.config.min_threads,
+            max_threads,
+            asked.jobs.max(wanted_tests),
+            kind == CallKind::Light,
+        );
+        let since_queued = Utc::now()
+            .signed_duration_since(head.queued_at)
+            .to_std()
+            .unwrap_or_default();
+        let since_last_start = self.last_start.map(|start| start.elapsed());
+        let situation = Situation {
+            managed_running: self.active,
+            waited: since_last_start.map_or(since_queued, |since| since.min(since_queued)),
+            since_last_start,
+        };
+        match budget::admit(
+            &view,
+            candidate,
+            situation,
+            self.settle(),
+            Duration::from_secs(self.config.idle_start_secs),
+        ) {
+            Admission::Start { threads, forced } => {
+                let grant = Grant {
+                    jobs: threads.min(asked.jobs).max(1),
+                    test_threads: test_cap(threads),
+                };
+                Some(Ok((kind, grant, forced)))
+            }
+            Admission::Wait(reason) => Some(Err(reason)),
+        }
+    }
+
+    /// Take the head of the queue and register it as running with `grant`.
+    fn launch_head(&mut self, kind: CallKind, grant: Grant, forced: bool) -> Option<Launch> {
+        let job = self.queue.pop_next()?;
+        let args = limit_args(kind, &job.args, grant, self.cpus);
+        let limits = EnvLimits {
+            jobs: grant.jobs,
+            test_threads: grant.test_threads,
+            test_thread_vars: kind.test_thread_vars(),
+            pools: self
+                .config
+                .pool_threads
+                .iter()
+                .map(|(name, threads)| (name.clone(), *threads))
+                .collect(),
+        };
+        let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
+        self.running.insert(
+            job.job_id.clone(),
+            RunningEntry {
+                job: RunningJob {
+                    job_id: job.job_id.clone(),
+                    project_dir: job.project_dir.clone(),
+                    alias: job.alias.clone(),
+                    args: args.clone(),
+                    pid: 0, // set by the runner
+                    started_at: Utc::now(),
+                    elapsed_ms: 0,
+                    source: RunningJobSource::Sheppard,
+                    grant: None,
+                },
+                kill_tx: Some(kill_tx),
+            },
+        );
+        let now = Instant::now();
+        self.loads.insert(
+            job.job_id.clone(),
+            CallState {
+                kind,
+                grant,
+                measured_charge: self.config.is_measured_charge(cargo_subcommand(&job.args)),
+                started: now,
+                measured: 0.0,
+                measured_peak: 0.0,
+                forced,
+            },
+        );
+        self.active += 1;
+        // a call that does not compile starts without the settling pause and does not
+        // impose one on the next call
+        if kind != CallKind::Light {
+            self.last_start = Some(now);
+        }
+        self.head_reason = None;
+        Some(Launch {
+            job,
+            args,
+            limits,
+            kill_rx,
+        })
+    }
+
+    fn grant_report(&self, job_id: &str) -> Option<GrantReport> {
+        let call = self.loads.get(job_id)?;
+        let charge = self.config.target_cpu_pct.map(|_| {
+            CallLoad {
+                grant_threads: call.grant.threads(),
+                measured: call.measured,
+                measured_peak: call.measured_peak,
+                age: call.started.elapsed(),
+                measured_charge: call.measured_charge,
+            }
+            .charge(self.settle())
+        });
+        Some(GrantReport {
+            kind: call.kind.label().to_string(),
+            jobs: call.grant.jobs,
+            test_threads: call.grant.test_threads,
+            charge,
+            measured_threads: Some(call.measured),
+            forced: call.forced,
+        })
+    }
+
+    fn budget_report(&self) -> Option<BudgetReport> {
+        let view = self.load_view()?;
+        Some(BudgetReport {
+            target_cpu_pct: self.config.target_cpu_pct.unwrap_or_default(),
+            cpus: self.cpus,
+            budget_threads: view.budget,
+            booked_threads: view.booked,
+            load_threads: view.load,
+            free_threads: view.free,
+        })
     }
 
     fn status_report(&mut self) -> StatusReport {
@@ -70,6 +370,7 @@ impl SharedState {
                     .signed_duration_since(job.started_at)
                     .num_milliseconds()
                     .max(0) as u64;
+                job.grant = self.grant_report(&job.job_id);
                 job
             })
             .collect();
@@ -77,7 +378,8 @@ impl SharedState {
 
         let mut queued_snapshots: Vec<QueuedJobSnapshot> = queued
             .iter()
-            .map(|j| QueuedJobSnapshot {
+            .enumerate()
+            .map(|(index, j)| QueuedJobSnapshot {
                 job_id: j.job_id.clone(),
                 project_dir: j.project_dir.clone(),
                 alias: j.alias.clone(),
@@ -87,7 +389,11 @@ impl SharedState {
                 source: QueuedJobSource::Sheppard,
                 pid: None,
                 child_count: 0,
-                reason: None,
+                reason: match &self.head_reason {
+                    Some((id, reason)) if index == 0 && *id == j.job_id => Some(reason.clone()),
+                    _ if index > 0 => Some("in line behind the head of the queue".to_string()),
+                    _ => None,
+                },
                 position: 0,
             })
             .collect();
@@ -119,10 +425,12 @@ impl SharedState {
             herd_max_active: self.config.herd_max_active,
             herd_active_external,
             herd_held_external,
+            budget: self.budget_report(),
         }
     }
 
-    fn can_start_another(&mut self) -> bool {
+    /// The gates without a load target: a free slot, CPU and RAM below their maxima.
+    fn can_start_another(&self) -> bool {
         let adopted_external = self.monitor.active_external_count();
         let active_builds = self.active + adopted_external;
 
@@ -365,7 +673,7 @@ impl Daemon {
     pub async fn run(config: GlobalConfig) -> Result<()> {
         let state = Arc::new(Mutex::new(SharedState::new(config)));
         let notify = Arc::new(Notify::new());
-        let (spawn_tx, spawn_rx) = mpsc::unbounded_channel::<QueuedJob>();
+        let (spawn_tx, spawn_rx) = mpsc::unbounded_channel::<Launch>();
 
         // Spawn the scheduler loop
         tokio::spawn(scheduler_loop(
@@ -481,7 +789,7 @@ async fn run_windows_listener(state: Arc<Mutex<SharedState>>, notify: Arc<Notify
 async fn scheduler_loop(
     state: Arc<Mutex<SharedState>>,
     notify: Arc<Notify>,
-    spawn_tx: mpsc::UnboundedSender<QueuedJob>,
+    spawn_tx: mpsc::UnboundedSender<Launch>,
 ) {
     let poll_ms = state.lock().await.config.herd_scan_ms.max(100);
     let mut resource_poll = tokio::time::interval(std::time::Duration::from_millis(poll_ms));
@@ -496,38 +804,40 @@ async fn scheduler_loop(
 
         let mut s = state.lock().await;
         s.monitor.refresh();
+        s.update_measurements();
         let managed_pids = s.managed_pids();
         let active = s.active;
         let config = s.config.clone();
         s.monitor
             .reconcile_external_herd(&managed_pids, &config, active);
 
-        while s.can_start_another() {
-            // Background jobs only start when the machine has no managed or
-            // herded-active builds. Higher priorities still go first via the queue.
-            if let Some(next) = s.queue.peek() {
-                if next.priority == crate::config::Priority::Background {
-                    let busy = s.active + s.monitor.active_external_count();
-                    if busy > 0 {
+        // Strict order: only the head of the queue is considered, so a stream of small
+        // calls cannot starve a large one behind it.
+        s.head_reason = None;
+        while let Some(decision) = s.head_decision() {
+            match decision {
+                Ok((kind, grant, forced)) => {
+                    let Some(launch) = s.launch_head(kind, grant, forced) else {
                         break;
-                    }
+                    };
+                    info!(
+                        "Scheduling job {} (priority={:?}, {}, jobs={}, test_threads={:?}{}) — {}/{} slots",
+                        launch.job.job_id,
+                        launch.job.priority,
+                        kind.label(),
+                        grant.jobs,
+                        grant.test_threads,
+                        if forced { ", after the bounded wait" } else { "" },
+                        s.active,
+                        slot_limit_label(s.config.slots),
+                    );
+                    let _ = spawn_tx.send(launch);
                 }
-            } else {
-                break;
-            }
-
-            if let Some(job) = s.queue.pop_next() {
-                s.active += 1;
-                info!(
-                    "Scheduling job {} (priority={:?}) — {}/{} slots",
-                    job.job_id,
-                    job.priority,
-                    s.active,
-                    slot_limit_label(s.config.slots),
-                );
-                let _ = spawn_tx.send(job);
-            } else {
-                break;
+                Err(reason) => {
+                    let head = s.queue.peek().map(|job| job.job_id.clone());
+                    s.head_reason = head.map(|id| (id, reason));
+                    break;
+                }
             }
         }
     }
@@ -540,43 +850,24 @@ async fn scheduler_loop(
 async fn runner_pool(
     state: Arc<Mutex<SharedState>>,
     notify: Arc<Notify>,
-    mut rx: mpsc::UnboundedReceiver<QueuedJob>,
+    mut rx: mpsc::UnboundedReceiver<Launch>,
 ) {
-    while let Some(queued_job) = rx.recv().await {
+    while let Some(launch) = rx.recv().await {
         let state = Arc::clone(&state);
         let notify = Arc::clone(&notify);
 
         tokio::spawn(async move {
+            // The scheduler has registered the job as running (with its kill switch).
+            let Launch {
+                job: queued_job,
+                args,
+                limits,
+                kill_rx,
+            } = launch;
             let job_id = queued_job.job_id.clone();
             let project_dir = queued_job.project_dir.clone();
-            let args = queued_job.args.clone();
-            let child_jobs = queued_job.child_jobs;
             let caller_env = queued_job.env.clone();
-            let alias = queued_job.alias.clone();
             let attached_tx = queued_job.attached_tx.clone();
-
-            let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
-
-            // Register as running
-            {
-                let mut s = state.lock().await;
-                s.running.insert(
-                    job_id.clone(),
-                    RunningEntry {
-                        job: RunningJob {
-                            job_id: job_id.clone(),
-                            project_dir: project_dir.clone(),
-                            alias: alias.clone(),
-                            args: args.clone(),
-                            pid: 0, // updated below
-                            started_at: Utc::now(),
-                            elapsed_ms: 0,
-                            source: RunningJobSource::Sheppard,
-                        },
-                        kill_tx: Some(kill_tx),
-                    },
-                );
-            }
 
             let start = Instant::now();
 
@@ -589,7 +880,7 @@ async fn runner_pool(
                 &project_dir,
                 &args,
                 &job_id,
-                child_jobs,
+                &limits,
                 use_sccache,
                 caller_env.as_deref(),
                 attached_tx.clone(),
@@ -650,6 +941,7 @@ async fn runner_pool(
             {
                 let mut s = state.lock().await;
                 s.running.remove(&job_id);
+                s.loads.remove(&job_id);
                 s.active = s.active.saturating_sub(1);
             }
             notify.notify_one();
@@ -1309,6 +1601,7 @@ mod tests {
                     source: RunningJobSource::Sheppard,
                     started_at: Utc::now() - chrono::Duration::milliseconds(1250),
                     elapsed_ms: 0,
+                    grant: None,
                 },
                 kill_tx: Some(kill_tx),
             },
@@ -1342,6 +1635,7 @@ mod tests {
                     source: RunningJobSource::Sheppard,
                     started_at: Utc::now(),
                     elapsed_ms: 0,
+                    grant: None,
                 },
                 kill_tx: Some(kill_tx),
             },
@@ -1374,6 +1668,128 @@ mod tests {
             CancelJobOutcome::Cancelled(job_id) => assert_eq!(job_id, full_id),
             _ => panic!("unique prefix should cancel queued job"),
         }
+    }
+
+    fn call(id: &str, line: &str, env: &[(&str, &str)]) -> QueuedJob {
+        let mut job = queued_job(id);
+        job.args = line.split_whitespace().map(str::to_string).collect();
+        job.env = Some(
+            env.iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect(),
+        );
+        job.queued_at = Utc::now();
+        job
+    }
+
+    fn quiet_state(config: GlobalConfig) -> SharedState {
+        let mut config = config;
+        config.herd_unmanaged = false;
+        config.max_cpu_pct = 100.0;
+        config.max_ram_pct = 100.0;
+        let mut state = SharedState::new(config);
+        state.cpus = 32;
+        state.machine_load = Some(0.0);
+        state
+    }
+
+    fn started(state: &mut SharedState) -> Launch {
+        let (kind, grant, forced) = state
+            .head_decision()
+            .expect("a queued job")
+            .expect("the head starts");
+        state.launch_head(kind, grant, forced).expect("launched")
+    }
+
+    #[test]
+    fn without_a_load_target_tests_keep_their_threads_and_compiles_get_child_jobs() {
+        let mut state = quiet_state(GlobalConfig::default());
+        state.queue.push(call(
+            "a",
+            "nextest run -j 25 --build-jobs 32",
+            &[("NEXTEST_TEST_THREADS", "25")],
+        ));
+        let launch = started(&mut state);
+        assert_eq!(launch.limits.jobs, 2);
+        assert_eq!(launch.limits.test_threads, None);
+        assert_eq!(
+            launch.args.join(" "),
+            "nextest run -j 25 --build-jobs 2",
+            "an explicit compile-job option no longer beats child_jobs"
+        );
+        // no settling pause without a load target
+        state.queue.push(call("b", "build", &[]));
+        assert!(matches!(state.head_decision(), Some(Ok(_))));
+    }
+
+    #[test]
+    fn a_fixed_test_limit_applies_without_a_load_target() {
+        let mut state = quiet_state(GlobalConfig {
+            test_threads: Some(4),
+            ..GlobalConfig::default()
+        });
+        state
+            .queue
+            .push(call("a", "nextest run", &[("NEXTEST_TEST_THREADS", "25")]));
+        let launch = started(&mut state);
+        assert_eq!(launch.limits.test_threads, Some(4));
+        assert_eq!(launch.limits.test_thread_vars, &["NEXTEST_TEST_THREADS"]);
+        state
+            .queue
+            .push(call("b", "test -- --test-threads 16", &[]));
+        let launch = started(&mut state);
+        assert_eq!(launch.args.join(" "), "test -- --test-threads 4");
+        assert_eq!(launch.limits.test_thread_vars, &["RUST_TEST_THREADS"]);
+    }
+
+    #[test]
+    fn with_a_load_target_calls_are_sized_from_the_budget_and_spaced() {
+        let mut state = quiet_state(GlobalConfig {
+            target_cpu_pct: Some(80.0),
+            max_threads: Some(12),
+            test_threads: Some(6),
+            ..GlobalConfig::default()
+        });
+        state.queue.push(call(
+            "a",
+            "nextest run -j 25",
+            &[("NEXTEST_TEST_THREADS", "25")],
+        ));
+        state.queue.push(call("b", "build", &[]));
+        let launch = started(&mut state);
+        assert_eq!(launch.limits.jobs, 12);
+        assert_eq!(launch.limits.test_threads, Some(6));
+        assert_eq!(launch.args.join(" "), "nextest run -j 6");
+
+        // the next call waits for the settling time, and says so
+        match state.head_decision() {
+            Some(Err(reason)) => assert!(reason.contains("settling"), "{reason}"),
+            _ => panic!("the second call must wait"),
+        }
+        // settled: it gets what is left of the 25.6-thread budget (12 booked)
+        state.last_start = Some(Instant::now() - Duration::from_secs(10));
+        if let Some(call) = state.loads.get_mut("a") {
+            call.started = Instant::now() - Duration::from_secs(10);
+        }
+        let launch = started(&mut state);
+        assert_eq!(launch.limits.jobs, 12);
+        state.last_start = Some(Instant::now() - Duration::from_secs(10));
+        for call in state.loads.values_mut() {
+            call.started = Instant::now() - Duration::from_secs(10);
+        }
+        // 24 of 25.6 booked: a third call waits for at least `min_threads` (2)
+        state.queue.push(call("c", "check", &[]));
+        assert!(matches!(state.head_decision(), Some(Err(_))));
+        let report = state.status_report();
+        assert_eq!(report.budget.as_ref().map(|b| b.free_threads), Some(1));
+        let running = report
+            .running
+            .iter()
+            .find(|job| job.job_id == "a")
+            .and_then(|job| job.grant.clone())
+            .expect("a grant is reported");
+        assert_eq!(running.test_threads, Some(6));
+        assert_eq!(running.charge, Some(12.0));
     }
 
     #[test]

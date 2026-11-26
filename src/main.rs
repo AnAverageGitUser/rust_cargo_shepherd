@@ -4,10 +4,12 @@
 //! binary is invoked as `cargo` (shim install), it attaches to the daemon
 //! and streams the real Cargo output/exit code.
 
+mod budget;
 mod client;
 mod config;
 mod daemon;
 mod ipc;
+mod limits;
 mod monitor;
 mod queue;
 mod runner;
@@ -392,6 +394,17 @@ async fn cmd_status() -> Result<()> {
                 "  herd thresholds: pause RAM >= {:.1}%  resume RAM < {:.1}%  scan {} ms",
                 report.herd_ram_pause_pct, report.herd_ram_resume_pct, report.herd_scan_ms,
             );
+            if let Some(budget) = &report.budget {
+                println!(
+                    "  load target {:.0}% of {} CPUs: budget {:.1} threads, booked {:.1}, load {:.1}, free {}",
+                    budget.target_cpu_pct,
+                    budget.cpus,
+                    budget.budget_threads,
+                    budget.booked_threads,
+                    budget.load_threads,
+                    budget.free_threads,
+                );
+            }
 
             if report.running.is_empty() && report.queued.is_empty() {
                 println!("{}", "  No active or queued builds.\n".dimmed());
@@ -415,7 +428,15 @@ async fn cmd_status() -> Result<()> {
                         elapsed,
                         source.dimmed(),
                     );
-                    println!("  {:>36}  {}", "", format!("[{}]", job.alias).yellow());
+                    println!(
+                        "  {:>36}  {}{}",
+                        "",
+                        format!("[{}]", job.alias).yellow(),
+                        job.grant
+                            .as_ref()
+                            .map(|grant| format!("  {}", grant_label(grant)).dimmed().to_string())
+                            .unwrap_or_default(),
+                    );
                 }
             }
 
@@ -732,6 +753,25 @@ fn parse_priority(s: &str) -> Result<Priority> {
 fn exit_with_error(message: &str) -> ! {
     eprintln!("{} {}", "✗".red(), message);
     std::process::exit(1);
+}
+
+/// What a running call was given, for `status` and the TUI: kind, compile jobs, test
+/// threads, its charge in the budget and its measured use.
+pub fn grant_label(grant: &crate::ipc::GrantReport) -> String {
+    let mut label = format!("{} jobs {}", grant.kind, grant.jobs);
+    if let Some(tests) = grant.test_threads {
+        label.push_str(&format!(" tests {tests}"));
+    }
+    if let Some(charge) = grant.charge {
+        label.push_str(&format!(" charge {charge:.1}"));
+    }
+    if let Some(measured) = grant.measured_threads {
+        label.push_str(&format!(" uses {measured:.1}"));
+    }
+    if grant.forced {
+        label.push_str(" (after the bounded wait)");
+    }
+    label
 }
 
 fn short_id(job_id: &str) -> String {

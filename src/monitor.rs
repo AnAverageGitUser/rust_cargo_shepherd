@@ -69,6 +69,25 @@ impl ResourceMonitor {
         self.last_cpu < max_cpu && self.last_ram_pct < max_ram
     }
 
+    /// CPU use, in threads (one fully busy logical CPU = 1.0), of the process trees
+    /// rooted at `roots`, from the last refresh. Work a tree hands to a process outside
+    /// it (the `sccache` server compiling for a cargo) is not counted.
+    pub fn tree_cpu_threads(&self, roots: &[u32]) -> HashMap<u32, f32> {
+        let processes: Vec<(u32, Option<u32>, f32)> = self
+            .sys
+            .processes()
+            .iter()
+            .filter_map(|(pid, process)| {
+                Some((
+                    pid_to_u32(pid)?,
+                    process.parent().and_then(pid_to_u32),
+                    process.cpu_usage() / 100.0,
+                ))
+            })
+            .collect();
+        sum_tree_usage(&processes, roots)
+    }
+
     pub fn active_external_count(&self) -> usize {
         self.herded
             .values()
@@ -346,6 +365,7 @@ impl ResourceMonitor {
                     source: RunningJobSource::ExternalRust,
                     started_at: job.started_at,
                     elapsed_ms,
+                    grant: None,
                 }),
                 HerdState::Suspended => queued.push(QueuedJobSnapshot {
                     job_id: job.job_id(),
@@ -417,6 +437,7 @@ impl ResourceMonitor {
                     source: RunningJobSource::ExternalCargo,
                     started_at,
                     elapsed_ms,
+                    grant: None,
                 })
             })
             .collect();
@@ -561,6 +582,30 @@ impl HerdedExternalJob {
 enum HerdState {
     Active,
     Suspended,
+}
+
+/// Sum of `usage` per tree: every process counts towards the nearest of its ancestors
+/// (itself included) that is in `roots`. `processes` are (pid, parent, usage).
+fn sum_tree_usage(processes: &[(u32, Option<u32>, f32)], roots: &[u32]) -> HashMap<u32, f32> {
+    let parents: HashMap<u32, Option<u32>> = processes
+        .iter()
+        .map(|(pid, parent, _)| (*pid, *parent))
+        .collect();
+    let roots: HashSet<u32> = roots.iter().copied().collect();
+    let mut sums: HashMap<u32, f32> = roots.iter().map(|root| (*root, 0.0)).collect();
+    for (pid, _, usage) in processes {
+        let mut current = Some(*pid);
+        // bounded walk: a pid reused by an unrelated process could close a cycle
+        for _ in 0..64 {
+            let Some(id) = current else { break };
+            if roots.contains(&id) {
+                *sums.entry(id).or_insert(0.0) += usage;
+                break;
+            }
+            current = parents.get(&id).copied().flatten();
+        }
+    }
+    sums
 }
 
 fn is_cargo_process(name: &str) -> bool {
@@ -826,7 +871,24 @@ impl Default for ResourceMonitor {
 
 #[cfg(test)]
 mod tests {
-    use super::is_rust_activity_process;
+    use super::{is_rust_activity_process, sum_tree_usage};
+
+    #[test]
+    fn tree_usage_sums_each_process_into_its_nearest_root() {
+        let processes = [
+            (10, Some(1), 0.1), // a managed cargo
+            (11, Some(10), 2.0),
+            (12, Some(11), 1.5),
+            (20, Some(1), 0.0), // another
+            (21, Some(20), 3.0),
+            (30, Some(1), 7.0), // not managed
+        ];
+        let sums = sum_tree_usage(&processes, &[10, 20, 99]);
+        assert!((sums[&10] - 3.6).abs() < 1e-4);
+        assert!((sums[&20] - 3.0).abs() < 1e-4);
+        assert!(sums[&99].abs() < 1e-4, "a root that has gone counts zero");
+        assert!(!sums.contains_key(&30));
+    }
 
     #[test]
     fn rust_activity_matcher_covers_startup_takeover_processes() {
