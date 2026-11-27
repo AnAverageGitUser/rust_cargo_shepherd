@@ -276,6 +276,21 @@ idle_start_secs = 20
 measured_charge = ["run", "r"]
 ```
 
+### What the daemon does when idle, and what it scans when
+
+- **Idle** (nothing queued, nothing running, `herd_unmanaged = false`): the scheduler sleeps until a call arrives,
+  waking only every 5 s to sample the machine's CPU use and RAM. That sample does not look at any process, so the
+  reading a new call's admission needs is never older than 5 s and always spans two samples (a CPU reading needs
+  two samples at least 200 ms apart; wakes closer together reuse the last reading).
+- **A call queued, none running:** the scheduler wakes every `herd_scan_ms` (at least 100 ms) for the settling
+  pause and the bounded wait, and samples CPU and RAM; it does not read the process table.
+- **Calls running:** in addition, it reads the process table once per wake (names and parents only), finds the
+  processes of each running call's tree in one pass, and asks only those for their CPU time.
+- **Herd mode** (`herd_unmanaged = true`): awake at `herd_scan_ms` always; the process table once per wake, with
+  command line, path and working directory read once per Rust process (not for every process on the machine).
+- **`shepherd status` and the TUI:** each status request reads the process table once, for the list of outside
+  cargo processes; the TUI asks every `ui_refresh_ms`.
+
 To try a build beside the installed daemon, give the test daemon, the shim and the CLI the same `SHEPHERD_PIPE`
 (Windows; a pipe name or a full `\\.\pipe\…` path) or `SHEPHERD_SOCKET` (Unix), a config of their own with
 `SHEPHERD_CONFIG=<path>`, `SHEPHERD_REAL_CARGO=<path to the real cargo>`, `herd_unmanaged = false` in that config

@@ -25,7 +25,7 @@ use crate::ipc::{
     RunningJob, RunningJobSource, StatusReport,
 };
 use crate::limits::{limit_args, request, CallKind, Grant};
-use crate::monitor::ResourceMonitor;
+use crate::monitor::{self, ResourceMonitor};
 use crate::queue::{PriorityQueue, QueuedJob};
 use crate::runner::{CargoRunner, EnvLimits};
 
@@ -71,7 +71,10 @@ struct SharedState {
     cpus: usize,
     /// Smoothed machine CPU load in threads; `None` before the first reading.
     machine_load: Option<f32>,
+    /// When the machine load was last folded in.
     last_tick: Option<Instant>,
+    /// When the running calls' process trees were last measured.
+    last_call_measure: Option<Instant>,
     last_start: Option<Instant>,
     /// Why the head of the queue waits: (`job_id`, reason).
     head_reason: Option<(String, String)>,
@@ -89,6 +92,7 @@ impl SharedState {
             cpus: std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
             machine_load: None,
             last_tick: None,
+            last_call_measure: None,
             last_start: None,
             head_reason: None,
         }
@@ -98,9 +102,32 @@ impl SharedState {
         Duration::from_millis(self.config.settle_ms)
     }
 
-    /// Fold the monitor's last reading into the smoothed machine load and each running
-    /// call's measured use. Called once per scheduler tick, after `monitor.refresh()`.
-    fn update_measurements(&mut self) {
+    /// One scheduler wake's measurements, as `plan` says: CPU and RAM (when the last
+    /// sample is old enough to give a valid reading), the process table at most once,
+    /// the running calls' process trees, the herd.
+    fn sample(&mut self, plan: WakePlan) {
+        if self.monitor.refresh_load() {
+            self.fold_machine_load();
+        }
+        let measure = plan.measure_calls
+            && monitor::load_sample_due(self.last_call_measure.map(|at| at.elapsed()));
+        if measure || plan.herd {
+            self.monitor.scan_processes();
+        }
+        if measure {
+            self.update_call_loads();
+        }
+        if plan.herd {
+            let managed_pids = self.managed_pids();
+            let active = self.active;
+            let config = self.config.clone();
+            self.monitor
+                .reconcile_external_herd(&managed_pids, &config, active);
+        }
+    }
+
+    /// Fold the monitor's newest CPU reading into the smoothed machine load.
+    fn fold_machine_load(&mut self) {
         let now = Instant::now();
         let dt = self
             .last_tick
@@ -112,6 +139,16 @@ impl SharedState {
             Some(previous) => budget::smooth(previous, sample, dt, budget::MACHINE_LOAD_TAU),
             None => sample,
         });
+    }
+
+    /// Measure each running call's process tree and fold it into the call's measured
+    /// use. Call after `monitor.scan_processes()`.
+    fn update_call_loads(&mut self) {
+        let now = Instant::now();
+        let dt = self
+            .last_call_measure
+            .map_or(Duration::from_secs(1), |last| now.duration_since(last));
+        self.last_call_measure = Some(now);
 
         let roots: Vec<(String, u32)> = self
             .running
@@ -290,6 +327,11 @@ impl SharedState {
             },
         );
         let now = Instant::now();
+        if self.loads.is_empty() {
+            // the trees were not measured while no call ran: the first measurement of
+            // this call spans from now, as it did when every wake measured
+            self.last_call_measure = Some(now);
+        }
         self.loads.insert(
             job.job_id.clone(),
             CallState {
@@ -352,7 +394,12 @@ impl SharedState {
     }
 
     fn status_report(&mut self) -> StatusReport {
-        self.monitor.refresh();
+        // CPU and RAM (if the last sample is old enough) and one scan of the process
+        // table for the list of outside cargo processes (or the herd)
+        if self.monitor.refresh_load() {
+            self.fold_machine_load();
+        }
+        self.monitor.scan_processes();
 
         let queued = self.queue.snapshot();
         let now = Utc::now();
@@ -786,30 +833,77 @@ async fn run_windows_listener(state: Arc<Mutex<SharedState>>, notify: Arc<Notify
 // Wakes whenever a job is added OR a job finishes.
 // Picks the highest-priority queued job and sends it to the runner pool.
 
+/// How long the scheduler sleeps between CPU/RAM samples while nothing is queued or
+/// running and herd mode is off. The sample is cheap (no process is looked at) and keeps
+/// the reading the next call's admission uses at most this old.
+const IDLE_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// What a scheduler wake measures, and when the next timed wake is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WakePlan {
+    /// Measure the process trees of the running calls (needs the process table).
+    measure_calls: bool,
+    /// Herd outside Rust builds (needs the process table with details).
+    herd: bool,
+    /// Sleep until a notify or this long.
+    next_wake: Duration,
+}
+
+/// The plan for a wake: awake (the configured interval) while calls are queued or
+/// running or herd mode is on, else idle (only a CPU/RAM sample every
+/// `IDLE_SAMPLE_INTERVAL`, no process scan). A queued call needs no process table, only
+/// the timer for its settling pause and bounded wait.
+fn wake_plan(queued: usize, running: usize, herd: bool, scan_ms: u64) -> WakePlan {
+    let awake = queued > 0 || running > 0 || herd;
+    WakePlan {
+        measure_calls: running > 0,
+        herd,
+        next_wake: if awake {
+            Duration::from_millis(scan_ms.max(100))
+        } else {
+            IDLE_SAMPLE_INTERVAL
+        },
+    }
+}
+
+impl SharedState {
+    fn wake_plan(&self) -> WakePlan {
+        wake_plan(
+            self.queue.len(),
+            self.running.len(),
+            self.config.herd_unmanaged,
+            self.config.herd_scan_ms,
+        )
+    }
+}
+
 async fn scheduler_loop(
     state: Arc<Mutex<SharedState>>,
     notify: Arc<Notify>,
     spawn_tx: mpsc::UnboundedSender<Launch>,
 ) {
-    let poll_ms = state.lock().await.config.herd_scan_ms.max(100);
-    let mut resource_poll = tokio::time::interval(std::time::Duration::from_millis(poll_ms));
-    resource_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    resource_poll.tick().await;
+    let mut next_wake = state.lock().await.wake_plan().next_wake;
 
     loop {
         tokio::select! {
-            _ = notify.notified() => {}
-            _ = resource_poll.tick() => {}
+            () = notify.notified() => {}
+            () = tokio::time::sleep(next_wake) => {}
         }
 
         let mut s = state.lock().await;
-        s.monitor.refresh();
-        s.update_measurements();
-        let managed_pids = s.managed_pids();
-        let active = s.active;
-        let config = s.config.clone();
-        s.monitor
-            .reconcile_external_herd(&managed_pids, &config, active);
+        // The monitor took its first CPU sample when the daemon started; a reading needs a
+        // second one `MIN_CPU_SAMPLE_INTERVAL` later. Only a call that arrives right after
+        // the start meets this: it waits for the remainder instead of being admitted on
+        // no reading.
+        if !s.queue.is_empty() {
+            if let Some(wait) = s.monitor.first_reading_wait() {
+                drop(s);
+                tokio::time::sleep(wait).await;
+                s = state.lock().await;
+            }
+        }
+        let plan = s.wake_plan();
+        s.sample(plan);
 
         // Strict order: only the head of the queue is considered, so a stream of small
         // calls cannot starve a large one behind it.
@@ -840,6 +934,7 @@ async fn scheduler_loop(
                 }
             }
         }
+        next_wake = s.wake_plan().next_wake;
     }
 }
 
@@ -1554,6 +1649,54 @@ mod tests {
             env: None,
             attached_tx: None,
         }
+    }
+
+    #[test]
+    fn the_scheduler_is_dormant_without_calls_or_herd() {
+        let idle = wake_plan(0, 0, false, 250);
+        assert_eq!(
+            idle,
+            WakePlan {
+                measure_calls: false,
+                herd: false,
+                next_wake: IDLE_SAMPLE_INTERVAL,
+            }
+        );
+    }
+
+    #[test]
+    fn a_queued_call_keeps_the_interval_but_needs_no_process_scan() {
+        let queued = wake_plan(2, 0, false, 1000);
+        assert!(!queued.measure_calls && !queued.herd);
+        assert_eq!(queued.next_wake, Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn running_calls_are_measured_and_herd_mode_stays_awake() {
+        let running = wake_plan(0, 1, false, 250);
+        assert!(running.measure_calls && !running.herd);
+        assert_eq!(running.next_wake, Duration::from_millis(250));
+
+        let herd = wake_plan(0, 0, true, 50);
+        assert!(herd.herd && !herd.measure_calls);
+        assert_eq!(
+            herd.next_wake,
+            Duration::from_millis(100),
+            "floor of 100 ms"
+        );
+    }
+
+    #[test]
+    fn a_state_with_a_started_call_is_awake() {
+        let mut state = quiet_state(GlobalConfig::default());
+        assert_eq!(state.wake_plan().next_wake, IDLE_SAMPLE_INTERVAL);
+        state.queue.push(queued_job("a"));
+        assert_eq!(
+            state.wake_plan().next_wake,
+            Duration::from_millis(state.config.herd_scan_ms.max(100))
+        );
+        let _launch = started(&mut state);
+        assert!(state.wake_plan().measure_calls);
     }
 
     #[test]

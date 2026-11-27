@@ -6,39 +6,95 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
+use sysinfo::{
+    CpuRefreshKind, MemoryRefreshKind, Pid, ProcessRefreshKind, RefreshKind, System, UpdateKind,
+};
 
 use crate::config::{GlobalConfig, Priority};
 use crate::ipc::{QueuedJobSnapshot, QueuedJobSource, RunningJob, RunningJobSource};
+
+/// The shortest time between two CPU samples that gives a usable reading: the machine's
+/// CPU use is the idle time between two samples, so two samples closer together than
+/// this say little (sysinfo's `MINIMUM_CPU_UPDATE_INTERVAL` is 200 ms on Windows).
+pub const MIN_CPU_SAMPLE_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Whether a new CPU/RAM sample should be taken, given the age of the last one: only
+/// when it is at least [`MIN_CPU_SAMPLE_INTERVAL`] old, so a reading always spans a
+/// usable interval (wakes in quick succession reuse the last reading).
+pub fn load_sample_due(last_sample_age: Option<Duration>) -> bool {
+    last_sample_age.map_or(true, |age| age >= MIN_CPU_SAMPLE_INTERVAL)
+}
+
+/// The wait before the first valid CPU reading: none once there is a reading, else the
+/// rest of [`MIN_CPU_SAMPLE_INTERVAL`] since the first sample.
+pub fn first_reading_wait(
+    has_reading: bool,
+    first_sample_age: Option<Duration>,
+) -> Option<Duration> {
+    if has_reading {
+        return None;
+    }
+    let age = first_sample_age.unwrap_or_default();
+    Some(MIN_CPU_SAMPLE_INTERVAL.saturating_sub(age))
+}
 
 pub struct ResourceMonitor {
     sys: System,
     last_cpu: f32,
     last_ram_pct: f64,
+    /// When CPU and RAM were last sampled.
+    last_load_sample: Option<Instant>,
+    /// A CPU reading over two samples exists.
+    has_reading: bool,
     herded: HashMap<u32, HerdedExternalJob>,
 }
 
 impl ResourceMonitor {
     pub fn new() -> Self {
+        // takes the first CPU sample; the first `refresh_load` after
+        // `MIN_CPU_SAMPLE_INTERVAL` gives a valid reading
         let sys = System::new_with_specifics(
             RefreshKind::new()
-                .with_cpu(CpuRefreshKind::everything())
-                .with_memory(MemoryRefreshKind::everything()),
+                .with_cpu(CpuRefreshKind::new().with_cpu_usage())
+                .with_memory(MemoryRefreshKind::new().with_ram()),
         );
         Self {
             sys,
             last_cpu: 0.0,
             last_ram_pct: 0.0,
+            last_load_sample: Some(Instant::now()),
+            has_reading: false,
             herded: HashMap::new(),
         }
     }
 
-    /// Refresh the internal counters. Call before reading CPU/RAM.
-    pub fn refresh(&mut self) {
-        self.sys.refresh_all();
-        self.sys.refresh_memory();
+    /// Age of the last CPU/RAM sample.
+    pub fn load_sample_age(&self) -> Option<Duration> {
+        self.last_load_sample.map(|at| at.elapsed())
+    }
+
+    /// How long to wait before a valid CPU reading can be taken, while there is none yet
+    /// (right after the start); `None` once there is one.
+    pub fn first_reading_wait(&self) -> Option<Duration> {
+        first_reading_wait(self.has_reading, self.load_sample_age())
+    }
+
+    /// Sample the machine's CPU use and RAM, if the last sample is old enough to give a
+    /// valid reading ([`load_sample_due`]); returns whether it sampled. Cheap: no
+    /// process is looked at.
+    pub fn refresh_load(&mut self) -> bool {
+        if !load_sample_due(self.load_sample_age()) {
+            return false;
+        }
+        self.sys
+            .refresh_cpu_specifics(CpuRefreshKind::new().with_cpu_usage());
+        self.sys
+            .refresh_memory_specifics(MemoryRefreshKind::new().with_ram());
+        self.last_load_sample = Some(Instant::now());
+        self.has_reading = true;
 
         let cpus = self.sys.cpus();
         self.last_cpu = if cpus.is_empty() {
@@ -53,6 +109,38 @@ impl ResourceMonitor {
         } else {
             (self.sys.used_memory() as f64 / total as f64) * 100.0
         };
+        true
+    }
+
+    /// Read the process table: every process with its name, parent and start time, and
+    /// nothing else (no command line, path, environment, CPU or memory). One
+    /// system call for the table plus a cheap check per known process; a process seen
+    /// for the first time is opened once. The details a consumer needs are filled
+    /// afterwards for the few processes it looks at (`tree_cpu_threads`,
+    /// `fill_details`).
+    pub fn scan_processes(&mut self) {
+        self.sys
+            .refresh_processes_specifics(ProcessRefreshKind::new());
+    }
+
+    /// Fill command line, executable path and working directory of the processes whose
+    /// name `wanted` accepts, once per process (`UpdateKind::OnlyIfNotSet`). Call after
+    /// `scan_processes`.
+    fn fill_details(&mut self, wanted: impl Fn(&str) -> bool) {
+        let pids: Vec<Pid> = self
+            .sys
+            .processes()
+            .iter()
+            .filter(|(_, process)| wanted(process.name()))
+            .map(|(pid, _)| *pid)
+            .collect();
+        let details = ProcessRefreshKind::new()
+            .with_cmd(UpdateKind::OnlyIfNotSet)
+            .with_exe(UpdateKind::OnlyIfNotSet)
+            .with_cwd(UpdateKind::OnlyIfNotSet);
+        for pid in pids {
+            self.sys.refresh_process_specifics(pid, details);
+        }
     }
 
     pub fn cpu_usage(&self) -> f32 {
@@ -70,22 +158,35 @@ impl ResourceMonitor {
     }
 
     /// CPU use, in threads (one fully busy logical CPU = 1.0), of the process trees
-    /// rooted at `roots`, from the last refresh. Work a tree hands to a process outside
+    /// rooted at `roots`, measured since the previous call. Call after
+    /// `scan_processes`: one pass over the table finds the members of the trees, and
+    /// only those are asked for their CPU time. Work a tree hands to a process outside
     /// it (the `sccache` server compiling for a cargo) is not counted.
-    pub fn tree_cpu_threads(&self, roots: &[u32]) -> HashMap<u32, f32> {
-        let processes: Vec<(u32, Option<u32>, f32)> = self
+    pub fn tree_cpu_threads(&mut self, roots: &[u32]) -> HashMap<u32, f32> {
+        if roots.is_empty() {
+            return HashMap::new();
+        }
+        let table: Vec<(u32, Option<u32>)> = self
             .sys
             .processes()
             .iter()
             .filter_map(|(pid, process)| {
-                Some((
-                    pid_to_u32(pid)?,
-                    process.parent().and_then(pid_to_u32),
-                    process.cpu_usage() / 100.0,
-                ))
+                Some((pid_to_u32(pid)?, process.parent().and_then(pid_to_u32)))
             })
             .collect();
-        sum_tree_usage(&processes, roots)
+        let cpu = ProcessRefreshKind::new().with_cpu();
+        let mut sums: HashMap<u32, f32> = roots.iter().map(|root| (*root, 0.0)).collect();
+        for (pid, root) in tree_members(&table, roots) {
+            let sys_pid = Pid::from_u32(pid);
+            // false: the process has ended since the scan
+            if !self.sys.refresh_process_specifics(sys_pid, cpu) {
+                continue;
+            }
+            if let Some(process) = self.sys.process(sys_pid) {
+                *sums.entry(root).or_insert(0.0) += process.cpu_usage() / 100.0;
+            }
+        }
+        sums
     }
 
     pub fn active_external_count(&self) -> usize {
@@ -95,6 +196,8 @@ impl ResourceMonitor {
             .count()
     }
 
+    /// Herd mode: adopt, suspend and resume outside Rust builds; without it, only list
+    /// the outside cargo processes. Call after `scan_processes`.
     pub fn reconcile_external_herd(
         &mut self,
         managed_pids: &[u32],
@@ -108,7 +211,7 @@ impl ResourceMonitor {
             };
         }
 
-        self.sys.refresh_processes();
+        self.fill_details(is_rust_activity_process);
         let now = Utc::now();
         let detected = self.detect_external_rust_roots(managed_pids, config);
         let seen: HashSet<u32> = detected.keys().copied().collect();
@@ -386,12 +489,13 @@ impl ResourceMonitor {
         ExternalHerdSnapshot { running, queued }
     }
 
+    /// The cargo processes the daemon did not start. Call after `scan_processes`.
     pub fn external_cargo_jobs(
         &mut self,
         managed_pids: &[u32],
         config: &GlobalConfig,
     ) -> Vec<RunningJob> {
-        self.sys.refresh_processes();
+        self.fill_details(is_cargo_process);
         let now = chrono::Utc::now();
         let shepherd_shims = known_shepherd_shim_paths();
 
@@ -451,7 +555,7 @@ impl ResourceMonitor {
     }
 
     pub fn kill_external_rust_pid(&mut self, target_pid: u32) -> bool {
-        self.sys.refresh_processes();
+        self.scan_processes();
         let mut pids = if let Some(job) = self.herded.remove(&target_pid) {
             job.process_pids()
         } else {
@@ -584,25 +688,41 @@ enum HerdState {
     Suspended,
 }
 
-/// Sum of `usage` per tree: every process counts towards the nearest of its ancestors
-/// (itself included) that is in `roots`. `processes` are (pid, parent, usage).
-fn sum_tree_usage(processes: &[(u32, Option<u32>, f32)], roots: &[u32]) -> HashMap<u32, f32> {
-    let parents: HashMap<u32, Option<u32>> = processes
-        .iter()
-        .map(|(pid, parent, _)| (*pid, *parent))
-        .collect();
+/// The members of the trees rooted at `roots`, each with its tree's root: every process
+/// belongs to the nearest of its ancestors (itself included) that is in `roots`.
+/// `processes` are (pid, parent); one parent map, one bounded walk per process.
+fn tree_members(processes: &[(u32, Option<u32>)], roots: &[u32]) -> HashMap<u32, u32> {
+    let parents: HashMap<u32, Option<u32>> = processes.iter().copied().collect();
     let roots: HashSet<u32> = roots.iter().copied().collect();
-    let mut sums: HashMap<u32, f32> = roots.iter().map(|root| (*root, 0.0)).collect();
-    for (pid, _, usage) in processes {
+    let mut members = HashMap::new();
+    for (pid, _) in processes {
         let mut current = Some(*pid);
         // bounded walk: a pid reused by an unrelated process could close a cycle
         for _ in 0..64 {
             let Some(id) = current else { break };
             if roots.contains(&id) {
-                *sums.entry(id).or_insert(0.0) += usage;
+                members.insert(*pid, id);
                 break;
             }
             current = parents.get(&id).copied().flatten();
+        }
+    }
+    members
+}
+
+/// Sum of `usage` per tree: every process counts towards the nearest of its ancestors
+/// (itself included) that is in `roots`. `processes` are (pid, parent, usage).
+#[cfg(test)]
+fn sum_tree_usage(processes: &[(u32, Option<u32>, f32)], roots: &[u32]) -> HashMap<u32, f32> {
+    let table: Vec<(u32, Option<u32>)> = processes
+        .iter()
+        .map(|(pid, parent, _)| (*pid, *parent))
+        .collect();
+    let members = tree_members(&table, roots);
+    let mut sums: HashMap<u32, f32> = roots.iter().map(|root| (*root, 0.0)).collect();
+    for (pid, _, usage) in processes {
+        if let Some(root) = members.get(pid) {
+            *sums.entry(*root).or_insert(0.0) += usage;
         }
     }
     sums
@@ -871,7 +991,58 @@ impl Default for ResourceMonitor {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_rust_activity_process, sum_tree_usage};
+    use std::time::Duration;
+
+    use super::{
+        first_reading_wait, is_rust_activity_process, load_sample_due, sum_tree_usage,
+        tree_members, MIN_CPU_SAMPLE_INTERVAL,
+    };
+
+    #[test]
+    fn tree_members_belong_to_their_nearest_root() {
+        let processes = [
+            (10, Some(1)),
+            (11, Some(10)),
+            (12, Some(11)),
+            (13, Some(12)), // a nested managed call
+            (14, Some(13)),
+            (30, Some(1)),
+            (40, Some(41)), // a cycle through a reused pid
+            (41, Some(40)),
+        ];
+        let members = tree_members(&processes, &[10, 13]);
+        assert_eq!(members[&10], 10);
+        assert_eq!(members[&12], 10);
+        assert_eq!(members[&13], 13);
+        assert_eq!(members[&14], 13);
+        assert!(!members.contains_key(&30));
+        assert!(!members.contains_key(&40));
+        assert!(tree_members(&processes, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_cpu_sample_is_taken_only_when_the_last_is_old_enough() {
+        assert!(load_sample_due(None));
+        assert!(!load_sample_due(Some(Duration::from_millis(50))));
+        assert!(load_sample_due(Some(MIN_CPU_SAMPLE_INTERVAL)));
+        assert!(load_sample_due(Some(Duration::from_secs(5))));
+    }
+
+    #[test]
+    fn the_first_reading_waits_for_the_rest_of_the_minimum_interval() {
+        assert_eq!(
+            first_reading_wait(false, Some(Duration::from_millis(50))),
+            Some(MIN_CPU_SAMPLE_INTERVAL - Duration::from_millis(50))
+        );
+        assert_eq!(
+            first_reading_wait(false, Some(Duration::from_secs(3))),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            first_reading_wait(true, Some(Duration::from_millis(1))),
+            None
+        );
+    }
 
     #[test]
     fn tree_usage_sums_each_process_into_its_nearest_root() {

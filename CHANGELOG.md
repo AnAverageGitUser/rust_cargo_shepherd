@@ -30,7 +30,19 @@ All notable cargo-shepherd changes are recorded here.
 - `SHEPHERD_PIPE` / `SHEPHERD_SOCKET` and `SHEPHERD_CONFIG` name another pipe or socket and config file, to try a
   second daemon beside the installed one.
 
+### Fixed
+- The daemon's constant CPU use (about two cores on a 32-thread Windows machine with ~380 processes, also with
+  nothing to do). Every wake (every `herd_scan_ms`) refreshed every process twice with full detail, and sysinfo's
+  `multithread` feature spread each refresh over a rayon pool whose 32 workers spun: about 270 ms of CPU per
+  refresh. Now sysinfo runs single-threaded; the scheduler sleeps while nothing is queued or running and herd mode
+  is off (a CPU/RAM sample every 5 s, no process scan); the process table is read at most once per wake, only while
+  a call runs, in herd mode or for a status request, with names and parents only; CPU time is read only for the
+  processes of the running calls' trees, command line and paths only for cargo / Rust processes and once per
+  process. A CPU reading always spans two samples at least 200 ms apart. See README, "What the daemon does when
+  idle".
+
 ### Changed
+- `herd_scan_ms` is read on every wake, so a change through `shepherd config` takes effect without a restart.
 - Whether a wrapper is already named (`RUSTC_WRAPPER`) is now read from the environment the cargo process gets (the
   caller's, when forwarded), not from the daemon's. `sccache` itself is still looked up on the daemon's `PATH`.
 - An explicit `-j N` / `--jobs N` (or `--config build.jobs=N`) above `child_jobs` no longer beats the limit: it is
